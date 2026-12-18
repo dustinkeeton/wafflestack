@@ -40,3 +40,6 @@ stacks/*/mods/*/.claude-plugin/types/
 
 # Obsidian
 .obsidian/
+
+# T3Code icons
+t3-project-icon*
