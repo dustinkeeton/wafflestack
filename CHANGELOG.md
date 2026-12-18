@@ -31,6 +31,85 @@ is what you reach for across a breaking one.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-11-20
+
+### Added
+
+- **`ci.runsOn` config key (github-workflow).** Sets the `runs-on:` of every job in the stack's
+  workflows (doctor, label-hook, hygiene, release, post-merge, evals, pr-green, pr-response).
+  The default is `ubuntu-latest`, so nothing changes unless you set it. A private repo can now
+  send these jobs to its own runner instead of billed hosted minutes:
+  `ci: { runsOn: '[self-hosted, linux, nas]' }` (quote a list; an unquoted YAML list is refused).
+  The value is limited to runner-label characters, so it cannot inject YAML or an expression.
+  Never use a self-hosted runner on a public repo: a fork's pull request could run code on it.
+
+### Fixed
+
+- **Hook workflows failed under npm 11 before doing anything.** The sandboxed `npx` in the
+  "Render missing wafflestack resources" step (hygiene, label-hook, pr-green, pr-response) pointed
+  `NPM_CONFIG_USERCONFIG` and `NPM_CONFIG_GLOBALCONFIG` at the same empty file, and npm 11
+  refuses that ("double-loading config … as "global", previously loaded as "user""). They now
+  point at two separate empty files, with the same isolation. The toolkit's own scheduled
+  `waffle-hygiene` had failed this way on every run.
+
+Consumer impact: plain re-render. Repos that use the hook workflows get the npm fix on render.
+
+## [0.21.0] - 2026-11-17
+
+### Added
+
+- **Read-only commit-policy inspection.** `wafflestack commit-policy` reports effective author,
+  committer, signer and exact co-author/sign-off trailers, and checks opt-in `personal`,
+  `personal-credit-agent`, `agent-credit-human` and `prepare-only` profiles. A runtime-only
+  personal global preference never enters canonical renders; repository signing requirements
+  cannot be weakened by a local override. Inspection never accesses keys, signs, commits,
+  changes configuration or grants execution authorization. Workflow guidance keeps commit
+  credit separate from PR attribution and platform participants.
+  **Consumer impact:** additive CLI/configuration and workflow guidance; re-render updates
+  installed skills and the shared identity-parser sidecar. The `configured` fallback preserves
+  existing recipes, per-agent avatar identities and signing posture; stricter profiles validate
+  those same inputs. See `docs/commit-policy.md` for setup and scope.
+
+### Removed
+
+- **The `obsidian-dev` and `expo-dev` stacks are gone.** Their agents (`plugin-architect`,
+  `mobile-architect`) and skills (`obsidian-plugin-dev`, `electron-security-audit`, `expo-ui`,
+  `expo-app-dev`) no longer ship with the toolkit. They served one kind of project each and
+  belong in a stack the project owns.
+  **Consumer impact:** breaking if your `stacks:` or `include:` names either stack or one of
+  those six items; the render fails on the unknown name. To keep one, copy `stacks/<name>/` from
+  the `v0.20.0` tag into a folder you own and list it as an external stack
+  (`- { name: obsidian-dev, source: ./path/to/obsidian-dev }`), where the folder holds the
+  `stack.yaml`. See `schema/AUTHORING-EXTERNAL-STACKS.md`. Otherwise remove the names from your
+  config. No migration runs for this.
+
+### Changed
+
+- **`render` and `install` no longer warn about opt-in syrup you have not installed.** The
+  "opt-in syrup … pairs with selected … but was not installed" and "requires opt-in syrup …
+  which was not installed" lines are gone, and a `requires:` edge onto an opt-in file your
+  targets leave out is silent too. These lines reached agents running `render` for unrelated
+  work, which read them as something to act on. The `setup` playbook still reports a skill whose
+  companion workflow is not installed, with the install command, and still asks the user
+  both / one / neither. The warning for an edge onto a default-render file is unchanged, and so
+  is the trust warning printed when external opt-in syrup is poured.
+  **Consumer impact:** fewer warnings on stderr; no rendered file or lock changes.
+- **An offline cache miss for a git `source:` stack no longer creates the source cache
+  directory.** The directory is made only when a fetch actually runs.
+  **Consumer impact:** none beyond no empty `~/.cache/wafflestack/…` directory after a failed
+  offline run.
+
+### Fixed
+
+- **`commit-policy` accepts a multi-line trailer written as a YAML block.** A
+  `git.coAuthorTrailer: |` block (which always ends in a newline) or a CRLF file no longer fails
+  with `expected only Co-authored-by: Name <email> lines`; blank lines are skipped. `--agent`
+  with a slug no selected stack installs now prints a notice (it may be a typo), and a slug such
+  as `constructor` no longer reports a spurious "override must be a map".
+  **Consumer impact:** none; inspection only.
+
+## [0.20.0] - 2026-11-09
+
 ### Added
 
 - `prepare-worktree` provisions pinned worktree-local harness resources before agent startup,
@@ -119,6 +198,14 @@ is what you reach for across a breaking one.
   **Consumer impact:** re-render only.
 
 ### Fixed
+
+- **A fetched git `source:` stack can no longer read files outside its checkout through a symlink.**
+  An `agents`, `skills`, `files` or `mods` entry that resolves outside the fetched checkout now fails
+  at load, before anything is read or rendered; a symlink that stays inside the checkout still loads,
+  and local-path sources are unchanged. `upstream:bump` also refuses a tree path with a `..`, `.`,
+  empty or backslash segment.
+  **Consumer impact:** none unless an external git stack symlinks out of its own repo — that stack
+  now fails to load.
 
 - **`.github/REVIEW_TEMPLATE.md` no longer links into the gitignored render (#818).** Its "Source"
   column linked `{{harness.skillsDir}}/<skill>/SKILL.md`, which 404s on GitHub whenever the rendered
@@ -3602,7 +3689,7 @@ are the slices (#593–#596). **Consumer impact (whole release):** re-render and
   (blocker / should-fix / nit), where "no holes found" is a valid outcome; distinct from the built-in
   `/code-review`, which reviews the author's *uncommitted* diff. `dry` (`/dry <path>`) removes genuine
   duplication under rule-of-three and semantic-sameness guardrails. Neither adds config keys. The
-  stack also shed its Obsidian/Synapse-specific assumptions, so it now drops cleanly into any project
+  stack also shed its Obsidian-specific assumptions, so it now drops cleanly into any project
   (#117). **The PR-green auto-trigger now ships** as opt-in syrup in `github-workflow`
   (`waffle-pr-green-hook.yml`): it dispatches `adversarial-review` the moment a PR's required checks go
   green (once per green transition, deduped by a review marker), and can render just the one skill via
@@ -3789,7 +3876,7 @@ are the slices (#593–#596). **Consumer impact (whole release):** re-render and
 - **`code-quality` made project-agnostic** (#117). `codebase-architecture` generalizes the Obsidian
   `onload()/onunload()` lifecycle to a neutral register/teardown contract and drops the hardcoded file
   tree for generic structure guidance; `tdd` gains an explicit "how and when to use" section; and the
-  stack's config descriptions are scrubbed of Obsidian/Synapse example strings. No config keys added
+  stack's config descriptions are scrubbed of project-specific example strings. No config keys added
   or removed.
 - **`clean-up` fast-forwards the local default branch** (#114). After `git fetch --prune`,
   `clean_up.sh --execute` fast-forwards the local default branch to the remote tip when you are on it

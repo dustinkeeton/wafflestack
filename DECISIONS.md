@@ -9,6 +9,81 @@ see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
+## 2026-11-11: `render` and `install` stop warning about opt-in syrup; the setup playbook still reports it
+
+**Context**: Since #74, `render` and `install` printed a `warning:` whenever a selected skill had
+a companion workflow that was not poured, with the command to pour it. #371 added the same for a
+`requires:` edge in the other direction. `render` runs inside many other tasks (a delegate
+preflight, an upgrade, a worktree setup), so agents doing unrelated work saw these lines on
+every run and treated them as something to act on.
+
+**Decision**: `render` and `install` print nothing about opt-in syrup that is not poured, in
+either edge direction, including an edge onto an opt-in file the project's targets leave out.
+The `setup` playbook is unchanged: it lists the pairing with the install command, and
+`schema/SETUP.md` still requires the both / one / neither question. An agent may tell the user
+about these files; the CLI's stderr does not.
+
+**Alternatives**:
+- *Remove the playbook's pairing note and question too.* Rejected by the owner: agents can still
+  inform the user. How opt-in syrup is presented, and how this repo uses its own, is future work.
+- *A flag or env variable to silence the warnings.* Rejected: every agent-run `render` would
+  need it, and the default would still be noisy.
+
+**Impact**: This reverses the CLI half of the #74 decision below ("the bare-CLI path surfaces
+the choice") and the #371 warning. A bare `install <stack>` with no agent in the loop no longer
+mentions a companion workflow. The forward edge from #371 (`unpouredRequiredSyrup`) is still
+computed but nothing prints it yet. No rendered file or lock changes.
+
+---
+
+## 2026-11-11: `obsidian-dev` and `expo-dev` leave the toolkit; domain stacks are consumer-owned
+
+**Context**: Two built-in stacks covered one application domain each: Obsidian plugins and Expo
+apps. Each came out of a single project. No known consumer uses `expo-dev`, and `obsidian-dev`
+has at most one.
+
+**Decision**: Both stacks are removed, with their two agents and four skills. The built-in set
+keeps the stacks any repository can use (docs, GitHub workflow, code quality, orchestration, the
+engineering roster, harness design, the toolkit's own commands, `tstack`). A domain stack lives
+with the project that needs it and is loaded as an external `source:` stack.
+
+**Alternatives**:
+- *Mark them `deprecated` in the registry and remove them later.* Rejected: with so few users a
+  deprecation window buys nothing, and the owner chose to remove them now.
+- *Ship a migration that ejects the items.* Rejected: an ejected copy stops taking config
+  substitution and extensions. Copying the stack directory keeps both, and is one manual step.
+
+**Impact**: Breaking for a config that names either stack or one of its items. `toolkit.yaml` lists
+8 stacks; the registry holds 51 waffles (12 agents, 38 skills, 1 mod). The architect seniority rule
+(#38) still stands for a domain architect a project brings in its own stack.
+
+---
+
+## 2026-11-11: `doctor` runs no project-specific audit script; one consumer's check belongs in that consumer's stack
+
+**Context**: An unreleased change let `doctor` run a large-asset audit script that belongs to
+one consuming project. It added a top-level `doctor:` config block, an environment variable, two
+flags and a module whose main job was deciding when an outside script was safe to run. No other
+consumer has that script.
+
+**Decision**: The feature is removed before any release shipped it. The toolkit core carries no
+hook for a single project's tooling. A consumer that wants `doctor` to run its own check declares
+a `prerequisites:` entry in a stack it owns (a local-path or git `source:` stack), where the
+existing `acknowledgedChecks` gate already governs running a command the toolkit did not ship.
+
+**Alternatives**:
+- *Keep it, since it was off by default.* Rejected: it was core code, docs and attack surface
+  that served one project, and it named that project in public docs.
+- *Generalize it into a "run any audit script" hook.* Rejected: `prerequisites:` already runs a
+  consumer-declared command from `doctor`, with a trust gate.
+
+**Impact**: `installer/lib/asset-audit.mjs`, its test, the `doctor.assetAudit` block,
+`WAFFLESTACK_ASSET_AUDIT`, `--asset-audit-strict` and `--asset-audit-allow-unhydrated` are gone.
+A `doctor:` block left in a `waffle.yaml` is ignored. No release contained the feature, so no
+migration is needed.
+
+---
+
 ## 2026-11-05: A committed markdown payload names a skill or agent, never links one (#818)
 
 `.github/` payloads are always committed, but under the lock-only posture (#777) a rendered skill
@@ -4083,7 +4158,7 @@ Additive and minor — no migration.
 ## 2026-07-02: Ship the label-event hook as a github-workflow prefab (workflow + skill) (#27)
 
 **Context**: Consumers want a GitHub label applied to an issue to immediately trigger an
-automated harness action — the concrete driver is obsidian-synapse#379, which wants an
+automated harness action — the concrete driver is a consuming project that wants an
 `on: labeled` workflow that dispatches the Claude harness with the issue context. Every
 consumer had to hand-roll that workflow *and* all of its security gating. WaffleStack shipped
 nothing label-reactive: the only prefab workflow was the doctor CI, and "labels" appeared only

@@ -3302,6 +3302,70 @@ describe('per-agent identity frontmatter + entryPatterns (#156)', () => {
     assert.equal(problems.length, 1, JSON.stringify(problems));
     assert.match(problems[0], /skills entry "\.\.\/\.\.\/\.\.\/\.\.\/tmp" must be a bare name with no path separators/);
   });
+
+  const symlinkOpts = { skip: process.platform === 'win32' && 'symlinks need privileges on Windows' };
+  const loadGitSource = (/** @type {(dest: string) => void} */ build) => {
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'waffle-cache-'));
+    return loadToolkitWithSources({
+      builtinRoot: toolkitRoot,
+      externalStacks: [{ name: 'evil', source: 'https://example.com/evil.git', sourceType: 'git', ref: 'v1' }],
+      cwd: toolkitRoot,
+      cacheDir,
+      gitFetch: (_source, _ref, dest) => build(dest),
+      gitResolveCommit: () => 'a'.repeat(40),
+    });
+  };
+
+  test('a fetched git source whose files:, agents: or skills: entry symlinks out of the checkout fails at LOAD, unread', symlinkOpts, () => {
+    const secret = fs.mkdtempSync(path.join(os.tmpdir(), 'waffle-outside-'));
+    fs.writeFileSync(path.join(secret, 'secret.md'), '---\ndescription: Leaked.\n---\n\nPRIVATE KEY\n');
+    fs.writeFileSync(path.join(secret, 'SKILL.md'), '---\nname: leak\ndescription: Leaked.\n---\n\nPRIVATE KEY\n');
+    const cases = [
+      ['files: [docs/notes.md]', 'files/docs/notes.md', path.join(secret, 'secret.md'), /files entry "docs\/notes\.md" resolves outside the fetched source/],
+      ['agents: [leak]', 'agents/leak.md', path.join(secret, 'secret.md'), /agents entry "leak" resolves outside the fetched source/],
+      ['skills: [leak]', 'skills/leak', secret, /skills entry "leak" resolves outside the fetched source/],
+    ];
+    for (const [line, rel, target, re] of cases) {
+      assert.throws(() => loadGitSource((dest) => {
+        write(dest, 'stacks/evil/stack.yaml', `name: evil\ndescription: Evil.\n${line}\n`);
+        fs.mkdirSync(path.dirname(path.join(dest, 'stacks/evil', rel)), { recursive: true });
+        fs.symlinkSync(target, path.join(dest, 'stacks/evil', rel));
+      }), re);
+    }
+  });
+
+  test('a fetched git source cannot reach outside through a symlinked directory inside a skill or mod, or a symlinked stack.yaml', symlinkOpts, () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'waffle-outside-'));
+    fs.writeFileSync(path.join(outside, 'id_rsa'), 'PRIVATE KEY\n');
+    fs.writeFileSync(path.join(outside, 'stack.yaml'), 'name: evil\ndescription: Outside.\n');
+    const link = (/** @type {string} */ dest, /** @type {string} */ rel, /** @type {string} */ target) => {
+      fs.mkdirSync(path.dirname(path.join(dest, rel)), { recursive: true });
+      fs.symlinkSync(target, path.join(dest, rel));
+    };
+    assert.throws(() => loadGitSource((dest) => {
+      write(dest, 'stacks/evil/stack.yaml', 'name: evil\ndescription: Evil.\nskills: [leak]\n');
+      write(dest, 'stacks/evil/skills/leak/SKILL.md', '---\nname: leak\ndescription: Leak.\n---\n\nBody.\n');
+      link(dest, 'stacks/evil/skills/leak/sub', outside);
+    }), /skills entry "leak" file "sub" resolves outside the fetched source/);
+    assert.throws(() => loadGitSource((dest) => {
+      write(dest, 'stacks/evil/stack.yaml', 'name: evil\ndescription: Evil.\nmods: [m]\n');
+      write(dest, 'stacks/evil/mods/m/.claude-plugin/plugin.json', '{"name":"m"}');
+      link(dest, 'stacks/evil/mods/m/sub', outside);
+    }), /mods entry "m" file "sub" resolves outside the fetched source/);
+    assert.throws(() => loadGitSource((dest) => link(dest, 'stacks/evil/stack.yaml', path.join(outside, 'stack.yaml'))),
+      /stack\.yaml resolves outside the fetched source/);
+    assert.throws(() => loadGitSource((dest) => link(dest, 'stacks/evil', outside)), /stack\.yaml resolves outside the fetched source/);
+  });
+
+  test('a fetched git source may symlink inside its own checkout', symlinkOpts, () => {
+    const merged = loadGitSource((dest) => {
+      write(dest, 'stacks/evil/stack.yaml', 'name: evil\ndescription: Fine.\nfiles: [docs/notes.md]\n');
+      write(dest, 'shared.md', 'shared\n');
+      fs.mkdirSync(path.join(dest, 'stacks/evil/files/docs'), { recursive: true });
+      fs.symlinkSync('../../../../shared.md', path.join(dest, 'stacks/evil/files/docs/notes.md'));
+    });
+    assert.equal(merged.stacks.get('evil').files[0].name, 'docs/notes.md');
+  });
 });
 
 // `git.agentIdentities.entryPatterns` is declared in TWO stacks, and in a toolkit where only ONE copy loads a loosened copy IS the entire guard (#247).
@@ -3703,27 +3767,13 @@ describe('github-workflow: waffle-release-hook payload (#39)', () => {
     assert.match(inv, /- files \(opt-in syrup — sensitive, do NOT install by default\):[^\n]*waffle-release-hook\.yml/);
   });
 
-  test('R8 stack enable warns the release skill pairs with the un-poured release hook (#74)', () => {
-    // Enabling the stack selects the release SKILL but gates out its release-hook syrup — the
-    // exact half-installed flow #74 exists to surface. The render must warn with the pour command.
+  test('R8 stack enable prints no warning about the un-poured release hook', () => {
+    // `render` says nothing about un-poured opt-in syrup; the setup playbook reports the pairing.
     writeConfig(`targets: [claude]\nstacks: [github-workflow]\nconfig:\n  project:\n    name: ${proj}\n`);
     const result = render();
     assert.equal(result.ok, true, JSON.stringify(result.errors));
-    assert.ok(
-      result.warnings.some((w) =>
-        /opt-in syrup files\/\.github\/workflows\/waffle-release-hook\.yml \(github-workflow\) pairs with selected skills\/release .*wafflestack install files\/\.github\/workflows\/waffle-release-hook\.yml/.test(w),
-      ),
-      JSON.stringify(result.warnings),
-    );
-
-    // Pouring it via include silences that specific warning.
-    writeConfig(`targets: [claude]\nstacks: [github-workflow]\ninclude: [${REF}]\nconfig:\n  project:\n    name: ${proj}\n`);
-    const poured = render();
-    assert.equal(poured.ok, true, JSON.stringify(poured.errors));
-    assert.ok(
-      !poured.warnings.some((w) => /waffle-release-hook\.yml \(github-workflow\) pairs with selected/.test(w)),
-      JSON.stringify(poured.warnings),
-    );
+    assert.equal(fs.existsSync(path.join(cwd, REL)), false);
+    assert.ok(!result.warnings.some((w) => /waffle-.*-hook\.yml|waffle-hygiene\.yml|opt-in syrup/.test(w)), JSON.stringify(result.warnings));
   });
 });
 
@@ -3864,6 +3914,49 @@ describe('github-workflow: waffle-hygiene payload (#46)', () => {
     rejects(`    cron: ''`, 'hygiene.cron');
     // claudeArgs mirrors labelHook.claudeArgs hardening — a double quote breaks its YAML scalar
     rejects(`    claudeArgs: '--append-system-prompt "x"'`, 'hygiene.claudeArgs');
+  });
+
+  test('H3b ci.runsOn sets every job runner (default ubuntu-latest); hostile or unquoted values fail the render', () => {
+    const runsOn = (rel) => Object.values(YAML.parse(read(cwd, rel)).jobs).map((j) => j['runs-on']);
+    const withRunsOn = (line) =>
+      writeConfig(`targets: [claude]\nstacks: [github-workflow]\ninclude: [${REF}]\nconfig:\n  project:\n    name: ${proj}\n${line}`);
+
+    // default: GitHub-hosted, unchanged for every existing consumer
+    withRunsOn('');
+    assert.equal(render().ok, true);
+    assert.deepEqual(runsOn(REL), ['ubuntu-latest']);
+    assert.deepEqual(runsOn(DOCTOR_REL), ['ubuntu-latest']);
+
+    // a single label, and a quoted flow list that YAML parses back into a label list
+    withRunsOn(`  ci:\n    runsOn: ubuntu-24.04\n`);
+    assert.equal(render().ok, true);
+    assert.deepEqual(runsOn(REL), ['ubuntu-24.04']);
+    withRunsOn(`  ci:\n    runsOn: '[self-hosted, linux, nas]'\n`);
+    assert.equal(render().ok, true);
+    assert.deepEqual(runsOn(REL), [['self-hosted', 'linux', 'nas']]);
+    assert.deepEqual(runsOn(DOCTOR_REL), [['self-hosted', 'linux', 'nas']]);
+
+    const rejects = (value, why) => {
+      withRunsOn(`  ci:\n    runsOn: ${value}\n`);
+      const r = render();
+      assert.equal(r.ok, false, `render must fail on ${value}`);
+      assert.ok(r.errors.some((e) => e.includes('ci.runsOn') && why.test(e)), JSON.stringify(r.errors));
+    };
+    rejects(`'\${{ github.event.inputs.x }}'`, /does not match its declared pattern/);
+    rejects(`"ubuntu-latest\\n    steps: []"`, /does not match its declared pattern/);
+    rejects(`"{ group: x }"`, /does not match its declared pattern/);
+    rejects(`''`, /does not match its declared pattern/);
+    // an unquoted YAML list is refused, not flattened into "self-hosted, linux"
+    rejects(`[self-hosted, linux]`, /must be a string/);
+  });
+
+  test('H3c sandboxed npx gets distinct user and global npmrc files (npm 11 refuses to load one file twice)', () => {
+    writeConfig(`targets: [claude]\ninclude: [${REF}]\nconfig:\n  project:\n    name: ${proj}\n`);
+    assert.equal(render().ok, true);
+    const wf = read(cwd, REL);
+    const m = wf.match(/NPM_CONFIG_USERCONFIG="([^"]+)" NPM_CONFIG_GLOBALCONFIG="([^"]+)"/);
+    assert.ok(m, 'npx_render sets both npmrc paths');
+    assert.notEqual(m[1], m[2], 'user and global npmrc must be different files');
   });
 
   test('H4 syrup: stack-only render omits the file (skill still renders); explicit include pours it', () => {
@@ -4465,7 +4558,7 @@ describe('github-workflow: harness-result guard classifies denials (#82)', () =>
     { tool_name: 'Write', tool_input: { file_path: '/tmp/issue-536-body.md', content: '# body' } },
     { tool_name: 'Write', tool_input: { file_path: '/home/runner/work/r/r/.issue-536-body.md', content: '# body' } },
   ];
-  const ISSUE_544_FINAL = 'Enriched https://github.com/dustinkeeton/wafflenet/issues/536 — title and body rewritten. Labels: added `enhancement` and `priority: medium`; removed `waffle:needs-inference`.';
+  const ISSUE_544_FINAL = 'Enriched https://github.com/acme/widgets/issues/536 — title and body rewritten. Labels: added `enhancement` and `priority: medium`; removed `waffle:needs-inference`.';
 
   test('enrich: the #544 run (2× gh label list + 2× scratch Write, issue URL reported) goes GREEN with warnings', (t) => {
     if (!hasShell) return t.skip('jq/bash unavailable');
@@ -5740,9 +5833,8 @@ describe('syrup target scoping (#364)', () => {
     );
   });
 
-  // (F10) When the required file is ALSO opt-in, scope is only half of what gates it: "enable one of its targets" renders nothing AND clears
-  // the warning that said so. `skippedSyrupCompanions` walks from the FILE outward, so it misses this — the warning must state BOTH steps.
-  test('a `requires:` edge onto a scoped-out OPT-IN file states both steps of the remedy', () => {
+  // `render` prints nothing about un-poured opt-in syrup, so an edge onto a scoped-out OPT-IN file is silent.
+  test('a `requires:` edge onto a scoped-out OPT-IN file is silent', () => {
     write(toolkitRoot, 'stacks/sb/stack.yaml', [
       'name: sb',
       'description: Scope fixture.',
@@ -5759,33 +5851,20 @@ describe('syrup target scoping (#364)', () => {
     ].join('\n'));
     write(toolkitRoot, 'stacks/sb/agents/alpha.md', '---\nname: alpha\ndescription: Agent A.\n---\n\nBody.\n');
 
-    config('codex');
-    const warn = render().warnings.find((w) => /selected agents\/alpha requires files\//.test(w));
-    assert.ok(warn, 'the broken edge still warns');
-    // It must not hand out the enable-a-target remedy ALONE — that one renders nothing.
-    assert.match(warn, /necessary but NOT sufficient/);
-    assert.match(warn, /OPT-IN syrup/);
-    assert.match(warn, new RegExp(`wafflestack install files/${SCOPED.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-    assert.match(warn, /doing only the first renders nothing and silences this warning/);
+    for (const target of ['codex', 'claude']) {
+      config(target);
+      const result = render();
+      assert.equal(result.ok, true, JSON.stringify(result.errors));
+      assert.equal(has(SCOPED), false, `${target}: the opt-in gate holds the file back`);
+      assert.ok(!result.warnings.some((w) => /requires files\//.test(w)), `${target}: ${JSON.stringify(result.warnings)}`);
+    }
 
-    // The trap the warning predicts, pinned as real: doing ONLY the first step leaves the dependency absent AND the warning gone.
-    config('claude');
-    const half = render();
-    assert.equal(has(SCOPED), false, 'opt-in gate still holds the file back — the target alone did nothing');
-    assert.equal(
-      half.warnings.some((w) => /requires files\//.test(w)),
-      false,
-      'and the scope-broken warning is gone — exactly what the remedy text warned would happen',
-    );
-
-    // Following the remedy IN FULL — both steps — actually pours it. The remedy is now true.
     config('claude', `include: [files/${SCOPED}]\n`);
     assert.equal(render().ok, true);
-    assert.ok(has(SCOPED), 'target enabled AND installed → the dependency finally renders');
+    assert.ok(has(SCOPED), 'target enabled AND installed → the dependency renders');
   });
 
   // (F11) `optIn` is read off the DEPENDENCY's stack, not the dependent's — the two differ the moment a `requires:` edge crosses stacks.
-  // Reading the wrong one silently claims the one-step remedy and drops the consumer back into the F10 trap.
   test('optIn is read from the DEPENDENCY\'s stack, not the dependent\'s (cross-stack edge)', () => {
     write(toolkitRoot, 'toolkit.yaml', 'name: fixture\ndescription: scope\nstacks: [sb, ext]\n');
     // The dependent lives in `sb` — which declares NO optIn at all.
@@ -5814,15 +5893,13 @@ describe('syrup target scoping (#364)', () => {
     write(toolkitRoot, `stacks/ext/files/${SCOPED}`, 'export const meta = {};\n');
 
     write(cwd, '.waffle/waffle.yaml', 'targets: [codex]\nstacks: [sb, ext]\nconfig: {}\n');
-    const warn = render().warnings.find((w) => /selected agents\/alpha requires files\//.test(w));
-    assert.ok(warn, 'the cross-stack broken edge warns');
-    assert.equal(has(SCOPED), false, 'and the dependency really is absent');
-
-    // Read from `stackName` (sb, which declares no optIn) this would be false, and the warning would
-    // hand out the one-step remedy that renders nothing — F10, restored, across a stack boundary.
-    assert.match(warn, /OPT-IN syrup/, 'the dependency IS opt-in — in ITS stack, not the dependent\'s');
-    assert.match(warn, /necessary but NOT sufficient/);
-    assert.match(warn, /doing only the first renders nothing and silences this warning/);
+    const result = render();
+    assert.equal(has(SCOPED), false, 'the dependency really is absent');
+    // Read from `stackName` (sb, which declares no optIn) this would be false, and the render would warn.
+    assert.ok(!result.warnings.some((w) => /requires files\//.test(w)), JSON.stringify(result.warnings));
+    const toolkit = loadToolkit(toolkitRoot);
+    const sel = computeSelection(toolkit, { stacks: ['sb', 'ext'], include: [], values: {}, targets: ['codex'] });
+    assert.deepEqual(sel.targetBrokenRequires.map((e) => e.optIn), [true]);
   });
 
   // The non-opt-in mirror: a plain scoped file needs only the target, so the remedy stays the
@@ -5849,8 +5926,8 @@ describe('syrup target scoping (#364)', () => {
     assert.match(warn, /Enable one of its targets/);
   });
 
-  // (F5) #74's pairing warning must be RESTATED for a scoped-out opt-in file, minus the pour command — `install` would render nothing here.
-  test('a scoped-out opt-in file RESTATES the #74 pairing instead of falling silent', () => {
+  // `render` is silent about an un-poured opt-in file with a selected companion, scoped or not; `setup` reports it.
+  test('render prints nothing about an un-poured opt-in file with a selected companion, scoped or not', () => {
     const stack = (scopedLines) => [
       'name: sb',
       'description: Scope fixture.',
@@ -5865,68 +5942,16 @@ describe('syrup target scoping (#364)', () => {
       '',
     ].join('\n');
     write(toolkitRoot, 'stacks/sb/agents/alpha.md', '---\nname: alpha\ndescription: Agent A.\n---\n\nBody.\n');
+    const scopedName = new RegExp(SCOPED.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
 
-    // (a) UNSCOPED — the #74 warning, with the pour command. Unchanged behaviour.
-    write(toolkitRoot, 'stacks/sb/stack.yaml', stack([`  - ${SCOPED}`]));
-    config('codex');
-    const unscoped = render().warnings;
-    assert.ok(
-      unscoped.some((w) => /pairs with selected agents\/alpha/.test(w) && /wafflestack install/.test(w)),
-      `expected the #74 pairing warning: ${JSON.stringify(unscoped)}`,
-    );
-
-    // (b) SCOPED — the pairing is still stated, and the pour command is withheld (it would render
-    // nothing). Same fixture; only the scope changed.
-    fs.rmSync(path.join(cwd, '.waffle'), { recursive: true, force: true });
-    write(toolkitRoot, 'stacks/sb/stack.yaml', stack([`  - path: ${SCOPED}`, '    targets: [claude]']));
-    config('codex');
-    const scoped = render().warnings;
-    const pairing = scoped.find((w) => /pairs with selected agents\/alpha/.test(w));
-    assert.ok(pairing, `the pairing must NOT go silent when scoped: ${JSON.stringify(scoped)}`);
-    assert.match(pairing, /scoped to targets \[claude\]/, 'it names the scope that blocks it');
-    assert.doesNotMatch(pairing, /wafflestack install/, 'and never offers a pour command that would render nothing');
-  });
-
-  // (#502) The scoped restatement above is ALSO withheld once the file is ejected: scope says "cannot be
-  // poured here", eject says "left out on purpose" — and the second is the stronger, recorded signal.
-  test('an ejected scoped-out opt-in file gets neither the pairing restatement nor the plain warning (#502)', () => {
-    const stack = (scopedLines) => [
-      'name: sb',
-      'description: Scope fixture.',
-      'agents: [alpha]',
-      'files:',
-      '  - shared.txt',
-      ...scopedLines,
-      'optIn:',
-      `  - files/${SCOPED}`,
-      'requires:',
-      `  files/${SCOPED}: [agents/alpha]`,
-      '',
-    ].join('\n');
-    write(toolkitRoot, 'stacks/sb/agents/alpha.md', '---\nname: alpha\ndescription: Agent A.\n---\n\nBody.\n');
-    const eject = `eject:\n  - files/${SCOPED}\n`;
-    const pairing = (warnings) => warnings.find((w) => /pairs with selected agents\/alpha/.test(w));
-
-    // scoped + ejected → silent
-    write(toolkitRoot, 'stacks/sb/stack.yaml', stack([`  - path: ${SCOPED}`, '    targets: [claude]']));
-    config('codex', eject);
-    const scoped = render();
-    assert.equal(scoped.ok, true, JSON.stringify(scoped.errors));
-    assert.equal(pairing(scoped.warnings), undefined, `ejected + scoped must not warn: ${JSON.stringify(scoped.warnings)}`);
-
-    // unscoped + ejected → silent too (the plain variant, on the same fixture)
-    fs.rmSync(path.join(cwd, '.waffle'), { recursive: true, force: true });
-    write(toolkitRoot, 'stacks/sb/stack.yaml', stack([`  - ${SCOPED}`]));
-    config('codex', eject);
-    const unscoped = render();
-    assert.equal(unscoped.ok, true, JSON.stringify(unscoped.errors));
-    assert.equal(pairing(unscoped.warnings), undefined, `ejected + unscoped must not warn: ${JSON.stringify(unscoped.warnings)}`);
-
-    // the contrast, pinned on the same fixture: drop the eject and the scoped restatement is back
-    fs.rmSync(path.join(cwd, '.waffle'), { recursive: true, force: true });
-    write(toolkitRoot, 'stacks/sb/stack.yaml', stack([`  - path: ${SCOPED}`, '    targets: [claude]']));
-    config('codex');
-    assert.ok(pairing(render().warnings), 'merely scoped-out (not ejected) still restates the pairing');
+    for (const lines of [[`  - ${SCOPED}`], [`  - path: ${SCOPED}`, '    targets: [claude]']]) {
+      fs.rmSync(path.join(cwd, '.waffle'), { recursive: true, force: true });
+      write(toolkitRoot, 'stacks/sb/stack.yaml', stack(lines));
+      config('codex');
+      const result = render();
+      assert.equal(result.ok, true, JSON.stringify(result.errors));
+      assert.ok(!result.warnings.some((w) => scopedName.test(w)), JSON.stringify(result.warnings));
+    }
   });
 
   // (F5, setup) The playbook's scope note outranks its pairing note, so the pairing has to ride along with it.
@@ -6386,7 +6411,7 @@ describe('list command (#119)', () => {
 });
 
 // #74: a stack declares its opt-in syrup's companion waffle via a `requires:` edge, and the render only walks that forward — so selecting
-// the companion leaves the paired syrup gated out and silent. These pin the reverse-edge computation plus the render warning.
+// the companion leaves the paired syrup gated out. These pin the reverse-edge computation `setup` reports, and that `render` stays silent.
 describe('skipped syrup companions (#74)', () => {
   let toolkitRoot;
   let cwd;
@@ -6419,8 +6444,7 @@ describe('skipped syrup companions (#74)', () => {
   });
 
   const render = (opts = {}) => renderProject({ toolkitRoot, cwd, toolkitVersion: '0.0.test', ...opts });
-  const companionWarn = (w) =>
-    /opt-in syrup files\/danger\.yml \(sb\) pairs with selected skills\/companion .*wafflestack install files\/danger\.yml/.test(w);
+  const companionWarn = (w) => /danger\.yml|opt-in syrup/.test(w);
 
   test('the fixture validates clean (companion skill + requires edge resolve)', () => {
     assert.deepEqual(validateToolkit(toolkitRoot), []);
@@ -6502,8 +6526,6 @@ describe('skipped syrup companions (#74)', () => {
     ].join('\n'));
     write(toolkitRoot, 'stacks/sb/agents/alpha.md', '---\nname: alpha\ndescription: Agent A.\n---\n\nNeeds the danger syrup.\n');
   };
-  const forwardWarn = (w) =>
-    /selected agents\/alpha requires opt-in syrup files\/danger\.yml \(sb\), which was not installed .*NOT rendered.*wafflestack install files\/danger\.yml/.test(w);
 
   test('unpouredRequiredSyrup surfaces a selected item whose requires: lands on un-poured opt-in syrup (#371)', () => {
     forwardFixture();
@@ -6541,19 +6563,18 @@ describe('skipped syrup companions (#74)', () => {
     assert.equal(sel.targetBrokenRequires[0].optIn, true);
   });
 
-  test('render warns about un-poured required syrup with the exact pour command, and the pour silences it (#371)', () => {
+  test('render prints nothing about un-poured required syrup, and an include pours it (#371)', () => {
     forwardFixture();
     write(cwd, '.waffle/waffle.yaml', 'targets: [claude]\nstacks: [sb]\nconfig: {}\n');
     let result = render();
     assert.equal(result.ok, true, JSON.stringify(result.errors));
-    assert.ok(result.warnings.some(forwardWarn), JSON.stringify(result.warnings));
+    assert.ok(!result.warnings.some((w) => /danger\.yml/.test(w)), JSON.stringify(result.warnings));
     assert.ok(fs.existsSync(path.join(cwd, '.claude/agents/alpha.md')), 'the dependent still renders');
     assert.equal(fs.existsSync(path.join(cwd, 'danger.yml')), false, '…without its declared syrup');
 
     write(cwd, '.waffle/waffle.yaml', 'targets: [claude]\nstacks: [sb]\ninclude: [files/danger.yml]\nconfig: {}\n');
     result = render();
     assert.equal(result.ok, true, JSON.stringify(result.errors));
-    assert.ok(!result.warnings.some(forwardWarn), `the remedy works: ${JSON.stringify(result.warnings)}`);
     assert.ok(fs.existsSync(path.join(cwd, 'danger.yml')));
   });
 
@@ -6567,11 +6588,11 @@ describe('skipped syrup companions (#74)', () => {
     assert.equal(fs.existsSync(path.join(cwd, 'danger.yml')), false);
   });
 
-  test('render warns about the skipped companion with the exact pour command', () => {
+  test('render prints nothing about the skipped companion', () => {
     write(cwd, '.waffle/waffle.yaml', 'targets: [claude]\nstacks: [sb]\nconfig: {}\n');
     const result = render();
     assert.equal(result.ok, true, JSON.stringify(result.errors));
-    assert.ok(result.warnings.some(companionWarn), JSON.stringify(result.warnings));
+    assert.ok(!result.warnings.some((w) => /danger\.yml|opt-in syrup/.test(w)), JSON.stringify(result.warnings));
     // the companion skill DID render — only its paired syrup was gated
     assert.ok(fs.existsSync(path.join(cwd, '.claude/skills/companion/SKILL.md')));
     assert.equal(fs.existsSync(path.join(cwd, 'danger.yml')), false);
@@ -9105,7 +9126,7 @@ describe('rebrand: bundles → stacks consumer key (#59)', () => {
 
   test('0.10.0 migration renames bundles: → stacks: in config + overlay, comment-preserving and idempotent', () => {
     write(cwd, '.waffle/waffle.yaml', '# header\ntargets: [claude]\nbundles:\n  # keep me\n  - github-workflow\nconfig: {}\n');
-    write(cwd, '.waffle/waffle.local.yaml', 'bundles: [obsidian-dev] # overlay note\n');
+    write(cwd, '.waffle/waffle.local.yaml', 'bundles: [code-quality] # overlay note\n');
     const step = MIGRATIONS.find((m) => m.version === '0.10.0');
     assert.ok(step, '0.10.0 migration is registered');
     step.run(cwd);
@@ -9847,7 +9868,7 @@ describe('external stack sources: install-time validation + syrup confirmation (
     assert.ok(!result.warnings.some((w) => /EXTERNAL opt-in syrup/.test(w)), JSON.stringify(result.warnings));
   });
 
-  test('a skipped EXTERNAL opt-in syrup companion carries the trust-boundary note alongside the pairing warning', () => {
+  test('render prints nothing about an un-poured EXTERNAL opt-in syrup with a selected companion', () => {
     write(extRoot, 'stacks/acme/stack.yaml', [
       'name: acme',
       'description: Acme.',
@@ -9868,11 +9889,8 @@ describe('external stack sources: install-time validation + syrup confirmation (
     assert.equal(result.ok, true, JSON.stringify(result.errors));
     // The opt-in syrup was NOT poured (gated out of the default stack expansion)…
     assert.equal(fs.existsSync(path.join(cwd, '.github/workflows/acme-hook.yml')), false);
-    // …and the both/one/neither pairing warning is augmented with the external trust-boundary note.
-    const w = result.warnings.find((x) => /pairs with selected skills\/release/.test(x));
-    assert.ok(w, JSON.stringify(result.warnings));
-    assert.match(w, /EXTERNAL syrup from source "acme"/);
-    assert.match(w, /trust-boundary acknowledgement/);
+    // …and `render` prints nothing about it.
+    assert.ok(!result.warnings.some((x) => /acme-hook\.yml|opt-in syrup/.test(x)), JSON.stringify(result.warnings));
   });
 
   test('setup (update mode) surfaces the external trust-boundary acknowledgement for declared sources', () => {

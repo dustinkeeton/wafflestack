@@ -1204,6 +1204,32 @@ setup: |-
     *lightweight* tag, which stores no tagger name/email — so on the release path the pushing
     token is the only identity there is.
 config:
+  git.commitProfile:
+    required: false
+    default: configured
+    pattern: '^(configured|personal|personal-credit-agent|agent-credit-human|prepare-only)$'
+    description: >-
+      Opt-in commit-policy inspection profile. Configured preserves existing git.cmd and trailer
+      behavior. Named profiles validate those existing inputs; they do not execute commits,
+      grant authorization, change signing posture, or provision keys. Without an explicit
+      repository selection, commit-policy reads the user's global wafflestack.commitProfile
+      preference at runtime only, never during render. Invocation selection wins over local
+      overlay, committed selection, global preference and the configured fallback, in that order.
+  git.requireSignedCommits:
+    required: false
+    default: false
+    modes: [true, false]
+    description: >-
+      Repository signing requirement inspected by commit-policy. True in either committed
+      config or local overlay requires signing; a local false or per-invocation profile
+      cannot weaken committed true. Prepare-only always hands execution to the human.
+  git.signOffTrailer:
+    required: false
+    default: ""
+    description: >-
+      Optional Signed-off-by attestation inspected separately from git.coAuthorTrailer and
+      cryptographic signing. Empty means none. Profile selection never grants attestation
+      consent; obtain explicit approval before including any configured sign-off.
   git.identitySection:
     required: false
     default: |-
@@ -1412,7 +1438,7 @@ config:
     description: Repo-relative directory where parallel-work git worktrees are created (keep it gitignored).
   project.name:
     required: true
-    description: Project name as used in prose and as the project-board title matcher, e.g. "Synapse".
+    description: Project name as used in prose and as the project-board title matcher, e.g. "Lantern".
   # #218 — the SINGLE-PROGRAM guard. THIS is the stack where the dead grant is emitted: each of the
   # four keys below lands inside the single-quoted `--allowedTools '…'` string as `Bash(<cmd>:*)`,
   # which the harness matches by LEADING PROGRAM. A compound value (`tsc --noEmit && eslint .`) is
@@ -1850,6 +1876,26 @@ config:
       forces the gate, `--yes` skips it. A non-interactive caller — CI, a subagent with no human on
       its turn — skips the gate (`nonInteractive: false`): that is the skill's standing "When called
       by agents" rule, now a declared property of the key.
+  ci.runsOn:
+    required: false
+    default: ubuntu-latest
+    pattern: '[A-Za-z0-9][A-Za-z0-9_.-]*|\[ ?[A-Za-z0-9][A-Za-z0-9_.-]*( ?, ?[A-Za-z0-9][A-Za-z0-9_.-]*)* ?\]'
+    patternHint: >-
+      runs-on must be one runner label (`ubuntu-latest`) or a YAML flow list of labels
+      (`[self-hosted, linux, nas]`), quoted in waffle.yaml as a string. Labels are letters,
+      digits, `_`, `.` and `-`; no quotes, `${{`, newlines or other YAML.
+    description: >-
+      The `runs-on:` value of EVERY job in this stack's workflows (doctor, label-hook, hygiene,
+      release, post-merge, evals, pr-green, pr-response), rendered verbatim. Default
+      `ubuntu-latest`: GitHub's hosted runner. Set it to a single label, or to a flow list QUOTED
+      as a string (`runsOn: '[self-hosted, linux, nas]'`) to send the jobs to your own runner,
+      e.g. to keep a private repo off billed hosted minutes. An unquoted YAML list is refused
+      with a "must be a string" error rather than flattened. The pattern allows only label
+      characters, so a value cannot inject YAML or an expression into the workflow. NEVER point
+      a PUBLIC repo at a self-hosted runner: any fork's pull request can then run code on that
+      machine. Self-hosted runners belong on private repos only. The runner must have `bash`,
+      `git`, and `node`/`npx` (the setup-node step in doctor installs node itself), and the
+      Claude-dispatch hooks need whatever claude-code-action needs.
   doctor.toolkitRef:
     required: false
     default: github:dustinkeeton/wafflestack#v{{harness.toolkitVersion}}

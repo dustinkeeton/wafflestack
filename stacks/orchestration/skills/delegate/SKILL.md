@@ -278,7 +278,7 @@ Present the plan to the user. On the no-args path, **lead with the resolved scop
 
 | # | Issue | Agent | Module(s) | Group |
 |---|-------|-------|-----------|-------|
-| 3 | Fix UI hang when... | plugin-architect | summarize | A |
+| 3 | Fix UI hang when... | ux-designer | summarize | A |
 | 5 | Fix folder picker... | lead-engineer | shared | B (serial) |
 
 **Parallel:** Group A runs simultaneously with worktree isolation
@@ -303,6 +303,21 @@ node {{harness.skillsDir}}/delegate/checkpoint.mjs --file {{delegate.checkpointD
 The validator enforces that every issue is assigned exactly once, branch names are well-formed, worktree presence matches group mode (parallel ⇒ has a path, serial ⇒ null), and — when set — `confirmedVia` requires `confirmed: true` (a recorded confirmation source can't sit atop an unconfirmed plan).
 
 ### Identity preflight (deterministic gate)
+
+First resolve the runtime profile using `git-workflow`'s **Commit policy inspection**, including
+the user's personal preference. A named profile also needs that inspection in each worker's
+actual checkout/environment before any commit-producing operation. Pass the exact proposed
+recipe/trailers and agent slug; do not treat this static preflight as authorization or key
+verification. Preserve the **Per-agent commit identity** derivation below for `configured` and
+`agent-credit-human`: the same display name, plus-address rules and exact overrides drive the
+avatar manifest and the commit identity. Inspect with `--agent <slug>`; when passing `--git-cmd`,
+pass the final derived recipe, not the base recipe. An explicit proposed command is checked
+verbatim, never silently repaired. Personal profiles keep the human author/committer; when
+crediting an agent, use that same resolved agent identity. Derivation selects no signing posture
+and proves neither email ownership nor key/account verification. Strict signing requirements
+still apply; do not disable signing or replace a per-agent email with the base bot to pass them.
+Propagate the selected profile and exact credit policy with each assignment. `prepare-only`
+hands off changes/message without committing, pushing or opening a PR.
 
 The plan is settled and nothing has happened yet: no board writes, no worktrees, no agents. This is the last moment at which a misconfigured git identity is free to fix. **Verify it now, with a script — not by eye.**
 
@@ -567,6 +582,11 @@ The **consumer overrides** — this project's resolved `git.agentIdentities` (`{
 {{git.agentIdentities}}
 ```
 
+These identity rules preserve the existing automation/avatar pattern; they do not select a
+profile or authorize a commit. `configured` and `agent-credit-human` use the derived automation
+command after inspection. Personal profiles keep the human command; `personal-credit-agent`
+uses the resolved agent identity only for its selected credit. `prepare-only` never executes it.
+
 Derive `{agent-git-cmd}` for an agent with slug `<agent-slug>`:
 
 1. **If the base command is bare of identity** — it sets **neither** `user.name` **nor** `user.email` (a plain `git`, or one that pins only a signing posture) — this project has **not** opted into a bot identity. Then `{agent-git-cmd}` is the base command **verbatim — no virtualization**, and `git.agentIdentities` is inert. The toolkit **never clobbers** a human's git config; `git.cmd` is the single opt-in switch and there is no second one. Stop here.
@@ -716,7 +736,7 @@ After all agents complete, present a summary. Build the table **from the checkpo
 
 | # | Issue | Agent | Status | PR |
 |---|-------|-------|--------|----|
-| 3 | Fix UI hang... | plugin-architect | done | #6 |
+| 3 | Fix UI hang... | ux-designer | done | #6 |
 | 5 | Fix folder picker... | lead-engineer | done | #7 |
 
 Build: passing
