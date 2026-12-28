@@ -92,6 +92,19 @@ test('private changes to tracked output fail without leaking values', (t) => {
   assert.equal(result.status, 'failed'); assert.doesNotMatch(JSON.stringify(result), /PRIVATE_MARKER/);
 });
 
+test('an uncommitted config or lock is named, with what to do, instead of a raw Git error', (t) => {
+  const f = fixture(t);
+  git(f.wt, 'rm', '-q', '--cached', '.waffle/waffle.lock.json'); git(f.wt, 'commit', '-m', 'ignore the lock');
+  for (const absent of [false, true]) {
+    if (absent) fs.unlinkSync(path.join(f.wt, '.waffle/waffle.lock.json'));
+    const result = f.run();
+    assert.equal(result.status, 'failed');
+    assert.match(result.errors.join(), /waffle\.lock\.json is not committed.*Posture 3 and worktrees/);
+    assert.doesNotMatch(result.errors.join(), /Command failed|fatal:/);
+    assert.equal(fs.existsSync(path.join(f.wt, '.agents/skills/hello')), false);
+  }
+});
+
 test('config/lock mismatch and missing release provenance have repair instructions', (t) => {
   const f = fixture(t);
   write(f.toolkit, 'stacks/demo/skills/hello/helper.mjs', 'changed toolkit');

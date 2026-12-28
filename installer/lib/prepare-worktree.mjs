@@ -16,6 +16,8 @@ import { applySettings, parseSettingsKey, settingsConflicts, settingsValueAt } f
 
 /** @param {string} cwd @param {string[]} args */
 const git = (cwd, args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+/** The committed bytes of a file as text, or null when HEAD doesn't have it. @param {string} cwd @param {string} rel */
+const committed = (cwd, rel) => { try { return git(cwd, ['show', `HEAD:${rel}`]); } catch { return null; } };
 /** @param {string} p */
 const present = (p) => { try { return fs.lstatSync(p); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
 /** @param {string} p @returns {any} JSON is validated by the consuming boundary. */
@@ -81,7 +83,9 @@ export function prepareWorktree({ cwd, toolkitRoot, offline = false, untrustedCo
     for (const input of [lockPath, configPath]) {
       const rel = path.relative(cwd, input);
       if (!resolveWritableInside(cwd, rel)) throw new Error('config or lock escapes the destination checkout');
-      if (git(cwd, ['show', `HEAD:${rel}`]) !== fs.readFileSync(input, 'utf8').trim()) throw new Error(`${rel} differs from HEAD — commit the intended inputs and lock before preparation`);
+      const head = committed(cwd, rel);
+      if (head === null) throw new Error(`${rel} is not committed — preparation reproduces the config and lock in HEAD. Commit both; if this repo keeps them out of Git on purpose, see "Posture 3 and worktrees" in docs/gitignore.md`);
+      if (head !== fs.readFileSync(input, 'utf8').trim()) throw new Error(`${rel} differs from HEAD — commit the intended inputs and lock before preparation`);
     }
     const lock = readLock(cwd);
     if (!lock) throw new Error('missing lock — run a pinned upgrade/render and commit the lock first');

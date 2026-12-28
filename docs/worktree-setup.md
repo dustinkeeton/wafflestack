@@ -4,7 +4,8 @@
 Claude, Codex and agents-dir resources from that checkout's committed config and lock.
 Run it outside the new session, after checkout creation and before launching the agent.
 It also works on a fresh clone. A successful exit is `ready` or `no-op`; a failed exit
-must stop the launch. Repeat after changing branches, pins, extensions or configuration.
+must stop the launch. Config and lock must be committed; if your repo keeps them out of Git,
+see [Posture 3 and worktrees](gitignore.md#posture-3-and-worktrees). Repeat after changing branches, pins, extensions or configuration.
 
 ## Install the command first
 

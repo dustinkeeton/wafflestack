@@ -31,6 +31,16 @@ is what you reach for across a breaking one.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`prepare-worktree` explains an uncommitted config or lock.** It used to print Git's own error
+  ("Command failed: git … exists on disk, but not in 'HEAD'"). It now names the file, says that
+  preparation reproduces what is in `HEAD`, and points to a new section of `docs/gitignore.md`:
+  "Posture 3 and worktrees", for a repo that keeps its whole setup out of Git. That setup lives in
+  a folder of its own, and each worktree links to it.
+
+  **Consumer impact:** none for a repo that commits its config and lock.
+
 ## [0.22.0] - 2026-11-20
 
 ### Added

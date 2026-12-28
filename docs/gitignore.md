@@ -600,6 +600,39 @@ of the tree *and* buys back the shared-source guarantee, for the price of commit
 file. Posture 3 is for when the *repo itself* must stay unaware of wafflestack — not merely
 uncluttered by it.
 
+#### Posture 3 and worktrees
+
+A new worktree or clone gets only committed files, so under Posture 3 it starts with no agents,
+no config and no lock. `prepare-worktree` can't fill the gap: it reproduces the config and lock
+in `HEAD`, and stops when they aren't there.
+
+Keep the setup in a folder of its own instead, outside the repo. Render there once, and link the
+result into each worktree:
+
+```sh
+SETUP=~/agent-setups/my-project    # holds .waffle/waffle.yaml, and any extensions
+npx --yes "github:dustinkeeton/wafflestack#$TAG" render --cwd "$SETUP"
+
+cd /path/to/worktree
+for p in .claude/skills .claude/agents .claude/settings.json .agents/skills .codex/agents; do
+  [ -e "$SETUP/$p" ] && [ ! -e "$p" ] && mkdir -p "${p%/*}" && ln -s "$SETUP/$p" "$p"
+done
+```
+
+Then tell Git to ignore the links, once per clone. `.git/info/exclude` works like `.gitignore`, holds
+for every worktree of the clone, and is never pushed:
+
+```sh
+printf '%s\n' /.claude/skills /.claude/agents /.claude/settings.json /.agents/skills /.codex/agents \
+  >> "$(git rev-parse --git-path info/exclude)"
+```
+
+Leave out the trailing slash: `.claude/skills/` matches a folder, not a link to one. Run the loop from
+whatever creates your worktrees, before the agent starts (a `post-checkout` hook, or your
+launcher's setup script). `render`, `upgrade` and `doctor` all take the same `--cwd "$SETUP"`, and a
+re-render reaches every worktree at once. The folder can be a private Git repo, which gives you back
+the lock's history without telling the code repo about it.
+
 ---
 
 ## Consequences at a glance
