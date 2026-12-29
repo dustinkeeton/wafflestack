@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { renderProject, treeOverlayLeaks } from './lib/render.mjs';
+import { renderProject, readTreeLock, treeOverlayLeaks } from './lib/render.mjs';
 import { prepareWorktree } from './lib/prepare-worktree.mjs';
 import { doctor } from './lib/doctor.mjs';
 import { defaultPluginsDir } from './lib/installed-mods.mjs';
@@ -25,10 +25,24 @@ import { readBoard } from './lib/board.mjs';
 import {
   loadProjectConfig,
   ensureGitignoreEntries,
+  ensureExcludeEntries,
+  verifyExcludeCoverage,
+  gitIgnoreStatus,
   recommendedGitignoreEntries,
   CONFIG_FILE,
+  LOCAL_CONFIG_FILE,
+  LOCK_FILE,
+  LOCAL_LOCK_FILE,
+  LEGACY_ROOT_CONFIG_FILE,
+  LEGACY_ROOT_LOCAL_CONFIG_FILE,
+  LEGACY_ROOT_LOCK_FILE,
+  LEGACY_CONFIG_FILE,
+  LEGACY_LOCAL_CONFIG_FILE,
+  LEGACY_LOCK_FILE,
+  LEGACY_EXTENSIONS_DIR,
   BASELINE_GITIGNORE_ENTRIES,
 } from './lib/project.mjs';
+import { parseSettingsKey } from './lib/settings.mjs';
 
 const toolkitRoot = path.resolve(fileURLToPath(import.meta.url), '..', '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(toolkitRoot, 'package.json'), 'utf8'));
@@ -81,23 +95,33 @@ try {
     case 'render': {
       const force = extractFlag(args, '--force');
       const gitignore = extractFlag(args, '--gitignore');
+      const exclude = extractFlag(args, '--exclude');
       const untrustedConfig = extractFlag(args, '--untrusted-config');
       if (args.length) {
         fail(`${command} takes no refs — use \`wafflestack install <ref…>\` to add a stack or item (it persists the choice, then re-renders); bare \`${command}\` re-renders the current selection`);
       }
       const toolkitIdentity = requireRelease(command);
-      runRender(force, toolkitIdentity, null, { untrustedConfig });
+      if (exclude) {
+        preflightExcludeConfig();
+        preflightExclude(toolkitIdentity, null, { untrustedConfig });
+      }
+      const rendered = runRender(force, toolkitIdentity, null, { untrustedConfig });
       if (gitignore) offerGitignore();
+      if (exclude) offerExclude(rendered);
       break;
     }
     case 'install': {
       const force = extractFlag(args, '--force');
       const gitignore = extractFlag(args, '--gitignore');
+      const exclude = extractFlag(args, '--exclude');
       // Gate BEFORE installRefs persists anything: a refused install must leave waffle.yaml as it found it.
       const toolkitIdentity = requireRelease('install');
+      if (exclude) preflightExcludeConfig();
       const installed = args.length ? installRefs({ toolkitRoot, cwd, refs: args, log: console.log }) : null;
-      runRender(force, toolkitIdentity, installed);
+      if (exclude) preflightExclude(toolkitIdentity, installed);
+      const rendered = runRender(force, toolkitIdentity, installed);
       if (gitignore) offerGitignore();
+      if (exclude) offerExclude(rendered);
       break;
     }
     case 'doctor': {
@@ -268,14 +292,28 @@ try {
     case 'setup': {
       // One onboarding command (#611). stdout stays the pure playbook; notices go to stderr.
       const gitignore = extractFlag(args, '--gitignore');
+      const exclude = extractFlag(args, '--exclude');
       // Refuse before scaffolding: a dropped ref would otherwise exit 0 having written a starter.
       if (args.length) fail(`${command} takes no refs (got ${args.join(', ')}) — use \`wafflestack install <ref…>\` to add a stack or item`);
       warnProvenance(identity()); // writes only the static starter, so it warns rather than refusing (#373)
+      if (exclude) preflightExcludeConfig();
       const { file, created } = scaffoldConfig({ cwd });
       if (created) console.error(`wrote ${file} — the playbook below walks you (or your coding agent) through the rest`);
       // No stack is chosen yet, so only the stack-independent baseline is knowable.
       if (gitignore) reportGitignore(ensureGitignoreEntries(cwd, [...BASELINE_GITIGNORE_ENTRIES]), console.error);
-      process.stdout.write(setupGuide(toolkitRoot, pkg.version, created ? undefined : cwd));
+      if (exclude) {
+        const { added } = ensureExcludeEntries(cwd, ['.waffle/', ...BASELINE_GITIGNORE_ENTRIES]);
+        reportExclude(added, console.error);
+        const verifyPaths = [
+          CONFIG_FILE,
+          ...(pathExists(LOCAL_CONFIG_FILE) ? [LOCAL_CONFIG_FILE] : []),
+          ...(pathExists(LOCK_FILE) ? [LOCK_FILE] : []),
+          ...(pathExists(LOCAL_LOCK_FILE) ? [LOCAL_LOCK_FILE] : []),
+        ];
+        const cov = verifyExcludeCoverage(cwd, verifyPaths);
+        assertExcludeCoverage(cov);
+      }
+      process.stdout.write(setupGuide(toolkitRoot, pkg.version, created ? undefined : cwd, { exclude }));
       break;
     }
     case 'list': {
@@ -485,6 +523,8 @@ function helpText() {
     '                    symlink that leaves the project root',
     '  --gitignore       setup/init/render/install: append the recommended .gitignore entries',
     '                    render/install: plus each overlay-fed render git would let you commit',
+    '  --exclude         setup/init/render/install: Posture 3 — append .waffle/ and untracked rendered',
+    '                    paths to .git/info/exclude (local to this clone and its worktrees, never pushed)',
     '  --yes             uninstall: actually delete (without it, uninstall only reports)',
     '                    reinstall: required by --clean, the one path that deletes your config',
     '  --keep-config     uninstall: keep .waffle/ — your selection, extensions and lock — and take',
@@ -535,6 +575,7 @@ function runRender(force = false, toolkitIdentity = null, installed = null, { un
   }
   console.log(`rendered ${result.written.length} files into ${cwd}`);
   if (result.removed.length) console.log(`removed stale: ${result.removed.join(', ')}`);
+  return result;
 }
 
 // Reached only after `runRender` succeeds — the explicit `--gitignore` flag is the consent.
@@ -543,6 +584,138 @@ function offerGitignore() {
   const project = loadProjectConfig(cwd);
   const leaks = (treeOverlayLeaks(cwd) ?? []).filter((l) => !l.tracked).map((l) => l.path);
   reportGitignore(ensureGitignoreEntries(cwd, [...recommendedGitignoreEntries(toolkit, project), ...leaks]));
+}
+
+function pathExists(rel) {
+  try {
+    fs.lstatSync(path.join(cwd, rel));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Refuse `--exclude` BEFORE modifying config, locks, or migrating legacy dot-paths when any
+// `.waffle/` input/lock or legacy migration source is tracked by Git.
+function preflightExcludeConfig() {
+  const inputs = [
+    CONFIG_FILE,
+    LOCAL_CONFIG_FILE,
+    LOCK_FILE,
+    LOCAL_LOCK_FILE,
+    LEGACY_ROOT_CONFIG_FILE,
+    LEGACY_ROOT_LOCAL_CONFIG_FILE,
+    LEGACY_ROOT_LOCK_FILE,
+    LEGACY_CONFIG_FILE,
+    LEGACY_LOCAL_CONFIG_FILE,
+    LEGACY_LOCK_FILE,
+    LEGACY_EXTENSIONS_DIR.split(path.sep).join('/'),
+  ];
+  const status = gitIgnoreStatus(cwd, inputs);
+  if (!status) {
+    fail('--exclude requires a Git repository (could not query Git tracking/ignore status)');
+  }
+  const tracked = [...status.tracked].sort();
+  if (tracked.length) {
+    fail(
+      `--exclude refused before writing:\n${tracked
+        .map((p) => `  - ${p} is tracked by Git — Posture 3 --exclude requires untracked config, locks, and legacy migration sources (untrack with \`git rm --cached ${p}\`)`)
+        .join('\n')}`,
+    );
+  }
+}
+
+// Pre-write safety check for `--exclude`: verify neither the new plan nor stale outputs/settings
+// that render will prune from the effective tree lock mutate tracked files or newly hide a
+// pre-existing user-owned settings file (e.g. untracked, unignored `.claude/settings.json`).
+function preflightExclude(toolkitIdentity, installed = null, { untrustedConfig = false } = {}) {
+  const planned = renderProject({
+    toolkitRoot,
+    cwd,
+    toolkitVersion: pkg.version,
+    toolkitIdentity,
+    untrustedConfig,
+    planOnly: true,
+  });
+  if (!planned.ok) {
+    for (const e of planned.errors) console.error(`error: ${e}`);
+    if (installed?.rollback()) {
+      console.error(`error: install refused — ${CONFIG_FILE} was restored; nothing was written`);
+    }
+    process.exit(1);
+  }
+  const treeLock = readTreeLock(cwd);
+  const prevFiles = Object.keys(treeLock?.files ?? {});
+  const prevSettingsFiles = Object.keys(treeLock?.settings ?? {}).map((k) => parseSettingsKey(k)?.file ?? k);
+  const written = [...planned.plan.effective.outputs.keys()];
+  const settingsFiles = [...planned.plan.effective.settings.keys()].map((k) => parseSettingsKey(k)?.file ?? k);
+  const allOutputPaths = [...new Set([...written, ...prevFiles])];
+  const allSettingsFiles = [...new Set([...settingsFiles, ...prevSettingsFiles])];
+  const checkPaths = [...new Set([...allOutputPaths, ...allSettingsFiles])];
+  if (!checkPaths.length) return;
+  const status = gitIgnoreStatus(cwd, checkPaths);
+  if (!status) {
+    if (installed?.rollback()) console.error(`error: install refused — ${CONFIG_FILE} was restored`);
+    fail('--exclude: could not query Git tracking/ignore status before rendering');
+  }
+  const conflicts = [];
+  for (const sf of allSettingsFiles) {
+    if (status.tracked.has(sf)) {
+      conflicts.push(`${sf} is tracked by Git — rendering or pruning into it would leave a committable diff in a local-only (--exclude) setup`);
+    } else if (fs.existsSync(path.join(cwd, sf)) && !status.ignored.has(sf)) {
+      conflicts.push(`${sf} already exists and is not ignored — --exclude refuses to merge into or hide a user-owned settings file (exclude it explicitly first, or back it up)`);
+    }
+  }
+  for (const p of allOutputPaths) {
+    if (status.tracked.has(p)) {
+      conflicts.push(`${p} is tracked by Git — refusing to overwrite or delete a tracked file in local-only (--exclude) mode`);
+    }
+  }
+  if (conflicts.length) {
+    if (installed?.rollback()) {
+      console.error(`error: install refused — ${CONFIG_FILE} was restored; nothing was written`);
+    }
+    fail(`--exclude refused before writing:\n${conflicts.map((c) => `  - ${c}`).join('\n')}`);
+  }
+}
+
+// Posture 3 twin of `offerGitignore`: writes literal, root-anchored `.git/info/exclude` entries
+// instead of `.gitignore`, then re-queries Git to verify every local-only path is actually ignored.
+function offerExclude(rendered) {
+  const toolkit = loadToolkit(toolkitRoot);
+  const project = loadProjectConfig(cwd);
+  const candidates = [...new Set([...(rendered.written ?? []), ...(rendered.settingsFiles ?? [])])];
+  const status = candidates.length ? gitIgnoreStatus(cwd, candidates) : { tracked: new Set(), ignored: new Set(), beyondSymlink: new Set() };
+  if (!status) fail('--exclude: could not query Git tracking/ignore status after rendering');
+  const untracked = candidates.filter((p) => !status.tracked.has(p));
+  const entries = ['.waffle/', ...recommendedGitignoreEntries(toolkit, project), ...untracked];
+  const { added } = ensureExcludeEntries(cwd, entries);
+  reportExclude(added);
+  const verifyPaths = [
+    CONFIG_FILE,
+    ...(pathExists(LOCAL_CONFIG_FILE) ? [LOCAL_CONFIG_FILE] : []),
+    LOCK_FILE,
+    ...(pathExists(LOCAL_LOCK_FILE) ? [LOCAL_LOCK_FILE] : []),
+    ...candidates,
+  ];
+  assertExcludeCoverage(verifyExcludeCoverage(cwd, verifyPaths));
+}
+
+function assertExcludeCoverage(cov) {
+  if (cov.ok) return;
+  if (cov.error) fail(cov.error);
+  const lines = ['--exclude: Git still considers local-only path(s) publishable:'];
+  for (const p of cov.tracked) lines.push(`  - tracked by Git: ${p}`);
+  for (const p of cov.uncovered) lines.push(`  - not ignored (check higher-priority .gitignore negations): ${p}`);
+  fail(lines.join('\n'));
+}
+
+function reportExclude(added, out = console.log) {
+  out(
+    added.length
+      ? `.git/info/exclude: added ${added.join(', ')}`
+      : '.git/info/exclude: already lists the Posture 3 entries — left unchanged',
+  );
 }
 
 function reportGitignore(added, out = console.log) {

@@ -31,6 +31,24 @@ is what you reach for across a breaking one.
 
 ## [Unreleased]
 
+### Added
+
+- **`--exclude` for `setup`, `init`, `render` and `install` (Posture 3).** Appends `.waffle/` and
+  untracked rendered paths to `.git/info/exclude` (shared by linked worktrees, never pushed)
+  instead of editing `.gitignore`, so a code repo can use Wafflestack locally without mentioning it
+  in Git.
+
+  **Consumer impact:** none unless `--exclude` is passed.
+
+### Fixed
+
+- **`prepare-worktree` explains an uncommitted config or lock.** It used to print Git's own error
+  ("Command failed: git … exists on disk, but not in 'HEAD'"). It now names the file, says that
+  preparation reproduces what is in `HEAD`, and points to a new section of `docs/gitignore.md`:
+  "Posture 3 and worktrees", for a repo that keeps its whole setup out of Git.
+
+  **Consumer impact:** none for a repo that commits its config and lock.
+
 ## [0.22.0] - 2026-11-20
 
 ### Added

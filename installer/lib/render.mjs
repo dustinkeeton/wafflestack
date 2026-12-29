@@ -352,6 +352,7 @@ export function renderProject({
     errors: [],
     warnings,
     written: [...effective.outputs.keys()],
+    settingsFiles: [...new Set([...effective.settings.keys()].map((k) => parseSettingsKey(k).file))],
     removed,
     sources,
     upstream,

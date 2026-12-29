@@ -23,12 +23,26 @@ import { offerablePlugins } from './plugins.mjs';
  * "Current configuration" section when the project at `cwd` is already configured, then an
  * inventory generated from the installed toolkit.
  */
-export function setupGuide(toolkitRoot, toolkitVersion, cwd, { locateClaude = claudeCli } = {}) {
+export function setupGuide(toolkitRoot, toolkitVersion, cwd, { locateClaude = claudeCli, exclude = false } = {}) {
   const playbook = fs
     .readFileSync(path.join(toolkitRoot, 'schema', 'SETUP.md'), 'utf8')
     .trimEnd();
   const toolkit = loadToolkit(toolkitRoot);
-  const sections = [playbook];
+  const sections = [];
+  if (exclude) {
+    sections.push([
+      '# Local-only mode (`--exclude` / Posture 3)',
+      '',
+      'You invoked `setup --exclude`. This repository keeps its entire Wafflestack setup out of Git',
+      'via `.git/info/exclude` — `.gitignore` is untouched and nothing Wafflestack generates should be committed.',
+      '',
+      '- **Always pass `--exclude`** on `render` and `install` (`wafflestack render --exclude`, `wafflestack install --exclude <ref…>`).',
+      '- **Skip every commit step in the playbook below:** do not stage or commit `.waffle/waffle.yaml`, `.waffle/waffle.lock.json`, or any rendered files.',
+      '- **Verify before finishing:** `git status -uall` must show no Wafflestack config, lock, or rendered files.',
+      '- Follow the rest of the playbook below with those overrides in force.',
+    ].join('\n'));
+  }
+  sections.push(playbook);
   const current = cwd ? currentConfigSection(toolkit, cwd, toolkitVersion, { locateClaude }) : null;
   if (current) sections.push(current);
   sections.push(toolkitInventory(toolkit, toolkitVersion));

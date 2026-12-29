@@ -14,8 +14,22 @@ import { upstreamLockEntries } from './upstream.mjs';
 import { safeDestination, acquirePreparation, recoverPreparation, replaceBytes, readBytes, sameBytes, RECEIPT_FILE, isHarnessPath as harnessPath } from './preparation-transaction.mjs';
 import { applySettings, parseSettingsKey, settingsConflicts, settingsValueAt } from './settings.mjs';
 
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 /** @param {string} cwd @param {string[]} args */
-const git = (cwd, args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const git = (cwd, args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+/** The committed bytes of a file as text, or null ONLY when HEAD truly lacks the path.
+ * Real Git read errors (corrupt object, permission error, etc.) are rethrown with context.
+ * @param {string} cwd @param {string} rel */
+function committed(cwd, rel) {
+  const listed = git(cwd, ['ls-tree', '-z', 'HEAD', '--', rel]);
+  if (!listed) return null;
+  try {
+    return git(cwd, ['show', `HEAD:${rel}`]);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`failed to read committed ${rel} from HEAD: ${detail}`);
+  }
+}
 /** @param {string} p */
 const present = (p) => { try { return fs.lstatSync(p); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
 /** @param {string} p @returns {any} JSON is validated by the consuming boundary. */
@@ -81,7 +95,9 @@ export function prepareWorktree({ cwd, toolkitRoot, offline = false, untrustedCo
     for (const input of [lockPath, configPath]) {
       const rel = path.relative(cwd, input);
       if (!resolveWritableInside(cwd, rel)) throw new Error('config or lock escapes the destination checkout');
-      if (git(cwd, ['show', `HEAD:${rel}`]) !== fs.readFileSync(input, 'utf8').trim()) throw new Error(`${rel} differs from HEAD — commit the intended inputs and lock before preparation`);
+      const head = committed(cwd, rel);
+      if (head === null) throw new Error(`${rel} is not committed — preparation reproduces the config and lock in HEAD. Commit both; if this repo keeps them out of Git on purpose, see "Posture 3 and worktrees" in docs/gitignore.md`);
+      if (head !== fs.readFileSync(input, 'utf8').trim()) throw new Error(`${rel} differs from HEAD — commit the intended inputs and lock before preparation`);
     }
     const lock = readLock(cwd);
     if (!lock) throw new Error('missing lock — run a pinned upgrade/render and commit the lock first');
