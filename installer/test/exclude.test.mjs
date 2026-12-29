@@ -298,6 +298,85 @@ describe('--exclude (Posture 3 .git/info/exclude)', () => {
     assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
   });
 
+  test('--exclude refuses before migrating tracked legacy config or legacy extensions', () => {
+    const legacyCfg =
+      'targets: [claude]\nstacks: []\ninclude: [skills/git-workflow]\nconfig:\n  project:\n    name: demo\n  git:\n    botName: Bot\n    botEmail: bot@example.com\n';
+    write(cwd, '.waffle.yaml', legacyCfg);
+    git(cwd, 'add', '.waffle.yaml');
+    git(cwd, 'commit', '-qm', 'track legacy root config');
+
+    const r1 = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(r1.status, 0);
+    assert.match(r1.stderr, /\.waffle\.yaml is tracked by Git/);
+    assert.equal(fs.existsSync(path.join(cwd, '.waffle.yaml')), true);
+    assert.equal(fs.existsSync(path.join(cwd, '.waffle/waffle.yaml')), false);
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
+
+    const i1 = spawnSync(
+      process.execPath,
+      [CLI, 'install', '--exclude', '--allow-unreleased', '--cwd', cwd, 'mods/waffle-view'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(i1.status, 0);
+    assert.match(i1.stderr, /\.waffle\.yaml is tracked by Git/);
+    assert.equal(fs.readFileSync(path.join(cwd, '.waffle.yaml'), 'utf8'), legacyCfg);
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
+
+    // Untrack .waffle.yaml and test tracked legacy .wafflestack/extensions descendant.
+    git(cwd, 'rm', '-q', '.waffle.yaml');
+    write(cwd, '.wafflestack/extensions/skills/custom/SKILL.md', '# custom\n');
+    git(cwd, 'add', '.wafflestack/extensions/skills/custom/SKILL.md');
+    git(cwd, 'commit', '-qm', 'track legacy extensions');
+    write(cwd, '.waffle/waffle.yaml', legacyCfg);
+
+    const r2 = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(r2.status, 0);
+    assert.match(r2.stderr, /\.wafflestack\/extensions\/skills\/custom\/SKILL\.md is tracked by Git/);
+    assert.equal(fs.existsSync(path.join(cwd, '.wafflestack/extensions/skills/custom/SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(cwd, '.waffle/extensions')), false);
+  });
+
+  test('setup --exclude and render --exclude fail when existing .waffle/waffle.local.yaml is tracked or unignored by .gitignore', () => {
+    const secretMarker = 'PRIVATE_OVERLAY_DO_NOT_LEAK_TOKEN';
+    write(cwd, '.waffle/waffle.local.yaml', `config:\n  project:\n    name: ${secretMarker}\n`);
+    write(cwd, '.gitignore', '!/.waffle/\n/.waffle/*\n!/.waffle/waffle.local.yaml\n');
+    git(cwd, 'add', '.gitignore');
+    git(cwd, 'commit', '-qm', 'unignore local overlay');
+
+    const setupRes = spawnSync(process.execPath, [CLI, 'setup', '--exclude', '--cwd', cwd], { encoding: 'utf8' });
+    assert.notEqual(setupRes.status, 0, 'setup --exclude must fail when waffle.local.yaml stays unignored');
+    assert.match(setupRes.stderr, /not ignored/);
+    assert.match(setupRes.stderr, /\.waffle\/waffle\.local\.yaml/);
+    assert.doesNotMatch(setupRes.stdout + setupRes.stderr, new RegExp(secretMarker));
+
+    write(
+      cwd,
+      '.waffle/waffle.yaml',
+      'targets: [claude]\nstacks: []\ninclude: [skills/git-workflow]\nconfig:\n  project:\n    name: demo\n  git:\n    botName: Bot\n    botEmail: bot@example.com\n',
+    );
+    const renderRes = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(renderRes.status, 0, 'render --exclude must fail when waffle.local.yaml stays unignored');
+    assert.match(renderRes.stderr, /not ignored/);
+    assert.match(renderRes.stderr, /\.waffle\/waffle\.local\.yaml/);
+    assert.doesNotMatch(renderRes.stdout + renderRes.stderr, new RegExp(secretMarker));
+
+    // Tracked .waffle/waffle.local.yaml must also be refused before writing.
+    git(cwd, 'add', '-f', '.waffle/waffle.local.yaml');
+    git(cwd, 'commit', '-qm', 'track local overlay');
+    const trackedRes = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(trackedRes.status, 0);
+    assert.match(trackedRes.stderr, /\.waffle\/waffle\.local\.yaml is tracked by Git/);
+    assert.doesNotMatch(trackedRes.stdout + trackedRes.stderr, new RegExp(secretMarker));
+  });
+
   test('--exclude fails cleanly outside a Git repository', () => {
     const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'waffle-nogit-'));
     try {

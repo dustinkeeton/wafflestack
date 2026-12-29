@@ -30,8 +30,16 @@ import {
   gitIgnoreStatus,
   recommendedGitignoreEntries,
   CONFIG_FILE,
+  LOCAL_CONFIG_FILE,
   LOCK_FILE,
   LOCAL_LOCK_FILE,
+  LEGACY_ROOT_CONFIG_FILE,
+  LEGACY_ROOT_LOCAL_CONFIG_FILE,
+  LEGACY_ROOT_LOCK_FILE,
+  LEGACY_CONFIG_FILE,
+  LEGACY_LOCAL_CONFIG_FILE,
+  LEGACY_LOCK_FILE,
+  LEGACY_EXTENSIONS_DIR,
   BASELINE_GITIGNORE_ENTRIES,
 } from './lib/project.mjs';
 import { parseSettingsKey } from './lib/settings.mjs';
@@ -296,7 +304,13 @@ try {
       if (exclude) {
         const { added } = ensureExcludeEntries(cwd, ['.waffle/', ...BASELINE_GITIGNORE_ENTRIES]);
         reportExclude(added, console.error);
-        const cov = verifyExcludeCoverage(cwd, [CONFIG_FILE]);
+        const verifyPaths = [
+          CONFIG_FILE,
+          ...(pathExists(LOCAL_CONFIG_FILE) ? [LOCAL_CONFIG_FILE] : []),
+          ...(pathExists(LOCK_FILE) ? [LOCK_FILE] : []),
+          ...(pathExists(LOCAL_LOCK_FILE) ? [LOCAL_LOCK_FILE] : []),
+        ];
+        const cov = verifyExcludeCoverage(cwd, verifyPaths);
         assertExcludeCoverage(cov);
       }
       process.stdout.write(setupGuide(toolkitRoot, pkg.version, created ? undefined : cwd, { exclude }));
@@ -572,18 +586,40 @@ function offerGitignore() {
   reportGitignore(ensureGitignoreEntries(cwd, [...recommendedGitignoreEntries(toolkit, project), ...leaks]));
 }
 
-// Refuse `--exclude` BEFORE modifying config or locks when `.waffle/` inputs/locks are tracked.
+function pathExists(rel) {
+  try {
+    fs.lstatSync(path.join(cwd, rel));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Refuse `--exclude` BEFORE modifying config, locks, or migrating legacy dot-paths when any
+// `.waffle/` input/lock or legacy migration source is tracked by Git.
 function preflightExcludeConfig() {
-  const inputs = [CONFIG_FILE, LOCK_FILE, LOCAL_LOCK_FILE];
+  const inputs = [
+    CONFIG_FILE,
+    LOCAL_CONFIG_FILE,
+    LOCK_FILE,
+    LOCAL_LOCK_FILE,
+    LEGACY_ROOT_CONFIG_FILE,
+    LEGACY_ROOT_LOCAL_CONFIG_FILE,
+    LEGACY_ROOT_LOCK_FILE,
+    LEGACY_CONFIG_FILE,
+    LEGACY_LOCAL_CONFIG_FILE,
+    LEGACY_LOCK_FILE,
+    LEGACY_EXTENSIONS_DIR.split(path.sep).join('/'),
+  ];
   const status = gitIgnoreStatus(cwd, inputs);
   if (!status) {
     fail('--exclude requires a Git repository (could not query Git tracking/ignore status)');
   }
-  const tracked = inputs.filter((p) => status.tracked.has(p));
+  const tracked = [...status.tracked].sort();
   if (tracked.length) {
     fail(
       `--exclude refused before writing:\n${tracked
-        .map((p) => `  - ${p} is tracked by Git — Posture 3 --exclude requires untracked config and locks (untrack with \`git rm --cached ${p}\`)`)
+        .map((p) => `  - ${p} is tracked by Git — Posture 3 --exclude requires untracked config, locks, and legacy migration sources (untrack with \`git rm --cached ${p}\`)`)
         .join('\n')}`,
     );
   }
@@ -657,8 +693,9 @@ function offerExclude(rendered) {
   reportExclude(added);
   const verifyPaths = [
     CONFIG_FILE,
+    ...(pathExists(LOCAL_CONFIG_FILE) ? [LOCAL_CONFIG_FILE] : []),
     LOCK_FILE,
-    ...(fs.existsSync(path.join(cwd, LOCAL_LOCK_FILE)) ? [LOCAL_LOCK_FILE] : []),
+    ...(pathExists(LOCAL_LOCK_FILE) ? [LOCAL_LOCK_FILE] : []),
     ...candidates,
   ];
   assertExcludeCoverage(verifyExcludeCoverage(cwd, verifyPaths));
