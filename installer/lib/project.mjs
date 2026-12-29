@@ -238,17 +238,15 @@ function defaultRunGit(cwd) {
 export const GITIGNORE_MARKER = '# wafflestack';
 
 /**
- * Idempotently append consumer-approved `.gitignore` entries — the one place the CLI writes
- * `.gitignore`, refining "never edits it" to "never edits it *unasked*". Append-only and non-
- * destructive (existing content verbatim, marker written once); creates the file when absent.
+ * Idempotently append entries under `GITIGNORE_MARKER` into an ignore file (`.gitignore` or
+ * `.git/info/exclude`). Append-only and non-destructive; creates parent directory and file if absent.
  *
- * @param {string} cwd
+ * @param {string} filePath
  * @param {Iterable<string>} entries
  * @returns {string[]} the entries actually added
  */
-export function ensureGitignoreEntries(cwd, entries) {
-  const gi = path.join(cwd, '.gitignore');
-  const existing = exists(gi) ? fs.readFileSync(gi, 'utf8') : '';
+function ensureIgnoreEntriesInFile(filePath, entries) {
+  const existing = exists(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
   const present = new Set(existing.split(/\r?\n/).map((line) => line.trim()));
   /** @type {string[]} */
   const toAdd = [];
@@ -271,8 +269,54 @@ export function ensureGitignoreEntries(cwd, entries) {
     const header = existing.includes(GITIGNORE_MARKER) ? '' : `\n${GITIGNORE_MARKER}\n`;
     out = `${base}${header}${block}`;
   }
-  fs.writeFileSync(gi, out);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, out);
   return toAdd;
+}
+
+/**
+ * Idempotently append consumer-approved `.gitignore` entries — the one place the CLI writes
+ * `.gitignore`, refining "never edits it" to "never edits it *unasked*". Append-only and non-
+ * destructive (existing content verbatim, marker written once); creates the file when absent.
+ *
+ * @param {string} cwd
+ * @param {Iterable<string>} entries
+ * @returns {string[]} the entries actually added
+ */
+export function ensureGitignoreEntries(cwd, entries) {
+  return ensureIgnoreEntriesInFile(path.join(cwd, '.gitignore'), entries);
+}
+
+/**
+ * Resolve the repository's shared `.git/info/exclude` path (works from the main checkout and from
+ * linked worktrees), or `null` when `cwd` is not inside a Git repository.
+ *
+ * @param {string} cwd
+ * @param {(args: string[], input?: string) => { status: number|null, stdout: string, error?: Error }} [runGit]
+ * @returns {string | null}
+ */
+export function resolveGitExcludeFile(cwd, runGit = defaultRunGit(cwd)) {
+  const res = runGit(['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude']);
+  if (res.error || res.status !== 0) return null;
+  const resolved = res.stdout.trim();
+  return resolved || null;
+}
+
+/**
+ * Idempotently append consumer-approved Posture 3 entries to `.git/info/exclude` (local to this
+ * clone, shared across its linked worktrees, never committed or pushed).
+ *
+ * @param {string} cwd
+ * @param {Iterable<string>} entries
+ * @param {(args: string[], input?: string) => { status: number|null, stdout: string, error?: Error }} [runGit]
+ * @returns {{ file: string, added: string[] }}
+ */
+export function ensureExcludeEntries(cwd, entries, runGit = defaultRunGit(cwd)) {
+  const file = resolveGitExcludeFile(cwd, runGit);
+  if (!file) {
+    throw new Error('--exclude requires a Git repository (could not locate .git/info/exclude)');
+  }
+  return { file, added: ensureIgnoreEntriesInFile(file, entries) };
 }
 
 /**

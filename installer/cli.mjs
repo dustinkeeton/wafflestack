@@ -25,6 +25,8 @@ import { readBoard } from './lib/board.mjs';
 import {
   loadProjectConfig,
   ensureGitignoreEntries,
+  ensureExcludeEntries,
+  gitIgnoreStatus,
   recommendedGitignoreEntries,
   CONFIG_FILE,
   BASELINE_GITIGNORE_ENTRIES,
@@ -81,23 +83,27 @@ try {
     case 'render': {
       const force = extractFlag(args, '--force');
       const gitignore = extractFlag(args, '--gitignore');
+      const exclude = extractFlag(args, '--exclude');
       const untrustedConfig = extractFlag(args, '--untrusted-config');
       if (args.length) {
         fail(`${command} takes no refs — use \`wafflestack install <ref…>\` to add a stack or item (it persists the choice, then re-renders); bare \`${command}\` re-renders the current selection`);
       }
       const toolkitIdentity = requireRelease(command);
-      runRender(force, toolkitIdentity, null, { untrustedConfig });
+      const rendered = runRender(force, toolkitIdentity, null, { untrustedConfig });
       if (gitignore) offerGitignore();
+      if (exclude) offerExclude(rendered);
       break;
     }
     case 'install': {
       const force = extractFlag(args, '--force');
       const gitignore = extractFlag(args, '--gitignore');
+      const exclude = extractFlag(args, '--exclude');
       // Gate BEFORE installRefs persists anything: a refused install must leave waffle.yaml as it found it.
       const toolkitIdentity = requireRelease('install');
       const installed = args.length ? installRefs({ toolkitRoot, cwd, refs: args, log: console.log }) : null;
-      runRender(force, toolkitIdentity, installed);
+      const rendered = runRender(force, toolkitIdentity, installed);
       if (gitignore) offerGitignore();
+      if (exclude) offerExclude(rendered);
       break;
     }
     case 'doctor': {
@@ -268,6 +274,7 @@ try {
     case 'setup': {
       // One onboarding command (#611). stdout stays the pure playbook; notices go to stderr.
       const gitignore = extractFlag(args, '--gitignore');
+      const exclude = extractFlag(args, '--exclude');
       // Refuse before scaffolding: a dropped ref would otherwise exit 0 having written a starter.
       if (args.length) fail(`${command} takes no refs (got ${args.join(', ')}) — use \`wafflestack install <ref…>\` to add a stack or item`);
       warnProvenance(identity()); // writes only the static starter, so it warns rather than refusing (#373)
@@ -275,6 +282,10 @@ try {
       if (created) console.error(`wrote ${file} — the playbook below walks you (or your coding agent) through the rest`);
       // No stack is chosen yet, so only the stack-independent baseline is knowable.
       if (gitignore) reportGitignore(ensureGitignoreEntries(cwd, [...BASELINE_GITIGNORE_ENTRIES]), console.error);
+      if (exclude) {
+        const { added } = ensureExcludeEntries(cwd, ['.waffle/', ...BASELINE_GITIGNORE_ENTRIES]);
+        reportExclude(added, console.error);
+      }
       process.stdout.write(setupGuide(toolkitRoot, pkg.version, created ? undefined : cwd));
       break;
     }
@@ -485,6 +496,8 @@ function helpText() {
     '                    symlink that leaves the project root',
     '  --gitignore       setup/init/render/install: append the recommended .gitignore entries',
     '                    render/install: plus each overlay-fed render git would let you commit',
+    '  --exclude         setup/init/render/install: Posture 3 — append .waffle/ and untracked rendered',
+    '                    paths to .git/info/exclude (local to this clone and its worktrees, never pushed)',
     '  --yes             uninstall: actually delete (without it, uninstall only reports)',
     '                    reinstall: required by --clean, the one path that deletes your config',
     '  --keep-config     uninstall: keep .waffle/ — your selection, extensions and lock — and take',
@@ -535,6 +548,7 @@ function runRender(force = false, toolkitIdentity = null, installed = null, { un
   }
   console.log(`rendered ${result.written.length} files into ${cwd}`);
   if (result.removed.length) console.log(`removed stale: ${result.removed.join(', ')}`);
+  return result;
 }
 
 // Reached only after `runRender` succeeds — the explicit `--gitignore` flag is the consent.
@@ -543,6 +557,27 @@ function offerGitignore() {
   const project = loadProjectConfig(cwd);
   const leaks = (treeOverlayLeaks(cwd) ?? []).filter((l) => !l.tracked).map((l) => l.path);
   reportGitignore(ensureGitignoreEntries(cwd, [...recommendedGitignoreEntries(toolkit, project), ...leaks]));
+}
+
+// Posture 3 twin of `offerGitignore`: writes `.git/info/exclude` instead of `.gitignore`, covering
+// `.waffle/` and every untracked rendered path so the repo itself stays unaware of wafflestack.
+function offerExclude(rendered) {
+  const toolkit = loadToolkit(toolkitRoot);
+  const project = loadProjectConfig(cwd);
+  const candidates = [...new Set([...(rendered.written ?? []), ...(rendered.settingsFiles ?? [])])];
+  const status = candidates.length ? gitIgnoreStatus(cwd, candidates) : null;
+  const untracked = candidates.filter((p) => !status?.tracked.has(p));
+  const entries = ['.waffle/', ...recommendedGitignoreEntries(toolkit, project), ...untracked];
+  const { added } = ensureExcludeEntries(cwd, entries);
+  reportExclude(added);
+}
+
+function reportExclude(added, out = console.log) {
+  out(
+    added.length
+      ? `.git/info/exclude: added ${added.join(', ')}`
+      : '.git/info/exclude: already lists the Posture 3 entries — left unchanged',
+  );
 }
 
 function reportGitignore(added, out = console.log) {

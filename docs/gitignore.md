@@ -606,32 +606,26 @@ A new worktree or clone gets only committed files, so under Posture 3 it starts 
 no config and no lock. `prepare-worktree` can't fill the gap: it reproduces the config and lock
 in `HEAD`, and stops when they aren't there.
 
-Keep the setup in a folder of its own instead, outside the repo. Render there once, and link the
-result into each worktree:
+Use `--exclude` to keep the entire setup in `.git/info/exclude` instead of `.gitignore` — it is
+local to the clone, shared by every linked worktree, and never pushed:
 
 ```sh
-SETUP=~/agent-setups/my-project    # holds .waffle/waffle.yaml, and any extensions
-npx --yes "github:dustinkeeton/wafflestack#$TAG" render --cwd "$SETUP"
-
-cd /path/to/worktree
-for p in .claude/skills .claude/agents .claude/settings.json .agents/skills .codex/agents; do
-  [ -e "$SETUP/$p" ] && [ ! -e "$p" ] && mkdir -p "${p%/*}" && ln -s "$SETUP/$p" "$p"
-done
+npx --yes "github:dustinkeeton/wafflestack#$TAG" setup --exclude
+# edit .waffle/waffle.yaml, then:
+npx --yes "github:dustinkeeton/wafflestack#$TAG" render --exclude
 ```
 
-Then tell Git to ignore the links, once per clone. `.git/info/exclude` works like `.gitignore`, holds
-for every worktree of the clone, and is never pushed:
+`render --exclude` (and `install --exclude`) writes `.waffle/` and every untracked rendered path
+into `.git/info/exclude`, leaving `.gitignore` untouched and `git status` clean. To provision a new
+worktree under Posture 3, copy (or link just the config file) `.waffle/waffle.yaml` from the main
+checkout or an external folder into the worktree and run `wafflestack render --exclude --cwd "$PWD"`
+— each worktree gets its own real rendered files without symlinking whole `.claude/` or `.agents/`
+directories.
 
-```sh
-printf '%s\n' /.claude/skills /.claude/agents /.claude/settings.json /.agents/skills /.codex/agents \
-  >> "$(git rev-parse --git-path info/exclude)"
-```
-
-Leave out the trailing slash: `.claude/skills/` matches a folder, not a link to one. Run the loop from
-whatever creates your worktrees, before the agent starts (a `post-checkout` hook, or your
-launcher's setup script). `render`, `upgrade` and `doctor` all take the same `--cwd "$SETUP"`, and a
-re-render reaches every worktree at once. The folder can be a private Git repo, which gives you back
-the lock's history without telling the code repo about it.
+If you want to version `.waffle/waffle.yaml` across machines without committing it to the code
+repo, keep the config in a private folder of its own (for example, a private dotfiles or config
+repo) and copy/link only `.waffle/waffle.yaml` into each checkout before running
+`render --exclude`.
 
 ---
 
