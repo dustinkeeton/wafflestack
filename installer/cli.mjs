@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { renderProject, treeOverlayLeaks } from './lib/render.mjs';
+import { renderProject, readTreeLock, treeOverlayLeaks } from './lib/render.mjs';
 import { prepareWorktree } from './lib/prepare-worktree.mjs';
 import { doctor } from './lib/doctor.mjs';
 import { defaultPluginsDir } from './lib/installed-mods.mjs';
@@ -93,7 +93,10 @@ try {
         fail(`${command} takes no refs — use \`wafflestack install <ref…>\` to add a stack or item (it persists the choice, then re-renders); bare \`${command}\` re-renders the current selection`);
       }
       const toolkitIdentity = requireRelease(command);
-      if (exclude) preflightExclude(toolkitIdentity, null, { untrustedConfig });
+      if (exclude) {
+        preflightExcludeConfig();
+        preflightExclude(toolkitIdentity, null, { untrustedConfig });
+      }
       const rendered = runRender(force, toolkitIdentity, null, { untrustedConfig });
       if (gitignore) offerGitignore();
       if (exclude) offerExclude(rendered);
@@ -105,6 +108,7 @@ try {
       const exclude = extractFlag(args, '--exclude');
       // Gate BEFORE installRefs persists anything: a refused install must leave waffle.yaml as it found it.
       const toolkitIdentity = requireRelease('install');
+      if (exclude) preflightExcludeConfig();
       const installed = args.length ? installRefs({ toolkitRoot, cwd, refs: args, log: console.log }) : null;
       if (exclude) preflightExclude(toolkitIdentity, installed);
       const rendered = runRender(force, toolkitIdentity, installed);
@@ -284,6 +288,7 @@ try {
       // Refuse before scaffolding: a dropped ref would otherwise exit 0 having written a starter.
       if (args.length) fail(`${command} takes no refs (got ${args.join(', ')}) — use \`wafflestack install <ref…>\` to add a stack or item`);
       warnProvenance(identity()); // writes only the static starter, so it warns rather than refusing (#373)
+      if (exclude) preflightExcludeConfig();
       const { file, created } = scaffoldConfig({ cwd });
       if (created) console.error(`wrote ${file} — the playbook below walks you (or your coding agent) through the rest`);
       // No stack is chosen yet, so only the stack-independent baseline is knowable.
@@ -567,7 +572,25 @@ function offerGitignore() {
   reportGitignore(ensureGitignoreEntries(cwd, [...recommendedGitignoreEntries(toolkit, project), ...leaks]));
 }
 
-// Pre-write safety check for `--exclude`: verify we won't mutate tracked files or newly hide a
+// Refuse `--exclude` BEFORE modifying config or locks when `.waffle/` inputs/locks are tracked.
+function preflightExcludeConfig() {
+  const inputs = [CONFIG_FILE, LOCK_FILE, LOCAL_LOCK_FILE];
+  const status = gitIgnoreStatus(cwd, inputs);
+  if (!status) {
+    fail('--exclude requires a Git repository (could not query Git tracking/ignore status)');
+  }
+  const tracked = inputs.filter((p) => status.tracked.has(p));
+  if (tracked.length) {
+    fail(
+      `--exclude refused before writing:\n${tracked
+        .map((p) => `  - ${p} is tracked by Git — Posture 3 --exclude requires untracked config and locks (untrack with \`git rm --cached ${p}\`)`)
+        .join('\n')}`,
+    );
+  }
+}
+
+// Pre-write safety check for `--exclude`: verify neither the new plan nor stale outputs/settings
+// that render will prune from the effective tree lock mutate tracked files or newly hide a
 // pre-existing user-owned settings file (e.g. untracked, unignored `.claude/settings.json`).
 function preflightExclude(toolkitIdentity, installed = null, { untrustedConfig = false } = {}) {
   const planned = renderProject({
@@ -585,9 +608,14 @@ function preflightExclude(toolkitIdentity, installed = null, { untrustedConfig =
     }
     process.exit(1);
   }
+  const treeLock = readTreeLock(cwd);
+  const prevFiles = Object.keys(treeLock?.files ?? {});
+  const prevSettingsFiles = Object.keys(treeLock?.settings ?? {}).map((k) => parseSettingsKey(k)?.file ?? k);
   const written = [...planned.plan.effective.outputs.keys()];
-  const settingsFiles = [...new Set([...planned.plan.effective.settings.keys()].map((k) => parseSettingsKey(k)?.file ?? k))];
-  const checkPaths = [...new Set([...written, ...settingsFiles])];
+  const settingsFiles = [...planned.plan.effective.settings.keys()].map((k) => parseSettingsKey(k)?.file ?? k);
+  const allOutputPaths = [...new Set([...written, ...prevFiles])];
+  const allSettingsFiles = [...new Set([...settingsFiles, ...prevSettingsFiles])];
+  const checkPaths = [...new Set([...allOutputPaths, ...allSettingsFiles])];
   if (!checkPaths.length) return;
   const status = gitIgnoreStatus(cwd, checkPaths);
   if (!status) {
@@ -595,16 +623,16 @@ function preflightExclude(toolkitIdentity, installed = null, { untrustedConfig =
     fail('--exclude: could not query Git tracking/ignore status before rendering');
   }
   const conflicts = [];
-  for (const sf of settingsFiles) {
+  for (const sf of allSettingsFiles) {
     if (status.tracked.has(sf)) {
-      conflicts.push(`${sf} is tracked by Git — rendering into it would leave a committable diff in a local-only (--exclude) setup`);
+      conflicts.push(`${sf} is tracked by Git — rendering or pruning into it would leave a committable diff in a local-only (--exclude) setup`);
     } else if (fs.existsSync(path.join(cwd, sf)) && !status.ignored.has(sf)) {
-      conflicts.push(`${sf} already exists and is not ignored — --exclude refuses to merge into and newly hide a user-owned settings file (exclude it explicitly first, or back it up)`);
+      conflicts.push(`${sf} already exists and is not ignored — --exclude refuses to merge into or hide a user-owned settings file (exclude it explicitly first, or back it up)`);
     }
   }
-  for (const p of written) {
+  for (const p of allOutputPaths) {
     if (status.tracked.has(p)) {
-      conflicts.push(`${p} is tracked by Git — refusing to overwrite a tracked file in local-only (--exclude) mode`);
+      conflicts.push(`${p} is tracked by Git — refusing to overwrite or delete a tracked file in local-only (--exclude) mode`);
     }
   }
   if (conflicts.length) {

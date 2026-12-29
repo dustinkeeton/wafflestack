@@ -225,6 +225,79 @@ describe('--exclude (Posture 3 .git/info/exclude)', () => {
     assert.match(second.stdout, /already lists the Posture 3 entries/);
   });
 
+  test('render --exclude refuses before pruning a tracked previously rendered skill or tracked previously managed settings', () => {
+    // 1. Render skills/git-workflow, force-track it, then replace selection with mods/waffle-view.
+    write(
+      cwd,
+      '.waffle/waffle.yaml',
+      'targets: [claude]\nstacks: []\ninclude: [skills/git-workflow]\nconfig:\n  project:\n    name: demo\n  git:\n    botName: Bot\n    botEmail: bot@example.com\n',
+    );
+    const r1 = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], { encoding: 'utf8' });
+    assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+    const skillPath = '.claude/skills/git-workflow/SKILL.md';
+    const origSkill = fs.readFileSync(path.join(cwd, skillPath), 'utf8');
+    git(cwd, 'add', '-f', skillPath);
+    git(cwd, 'commit', '-qm', 'track skill');
+
+    write(cwd, '.waffle/waffle.yaml', 'targets: [claude]\nstacks: []\ninclude: [mods/waffle-view]\nconfig:\n  project:\n    name: demo\n');
+    const r2 = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], { encoding: 'utf8' });
+    assert.notEqual(r2.status, 0);
+    assert.match(r2.stderr, /tracked by Git/);
+    assert.equal(fs.readFileSync(path.join(cwd, skillPath), 'utf8'), origSkill);
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
+
+    // 2. Render mods/waffle-view, track .claude/settings.json, then empty selection -> must NOT prune tracked settings.
+    git(cwd, 'rm', '-q', skillPath);
+    git(cwd, 'commit', '-qm', 'drop skill');
+    fs.rmSync(path.join(cwd, '.waffle/waffle.lock.json'), { force: true });
+    const r3 = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], { encoding: 'utf8' });
+    assert.equal(r3.status, 0, r3.stdout + r3.stderr);
+    const origSettings = fs.readFileSync(path.join(cwd, '.claude/settings.json'), 'utf8');
+    git(cwd, 'add', '-f', '.claude/settings.json');
+    git(cwd, 'commit', '-qm', 'track settings');
+
+    write(cwd, '.waffle/waffle.yaml', 'targets: [claude]\nstacks: []\ninclude: []\nconfig:\n  project:\n    name: demo\n');
+    const r4 = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], { encoding: 'utf8' });
+    assert.notEqual(r4.status, 0);
+    assert.match(r4.stderr, /tracked by Git/);
+    assert.equal(fs.readFileSync(path.join(cwd, '.claude/settings.json'), 'utf8'), origSettings);
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
+  });
+
+  test('install --exclude and render --exclude refuse before modifying a tracked config or tracked lock', () => {
+    const origCfg =
+      'targets: [claude]\nstacks: []\ninclude: [skills/git-workflow]\nconfig:\n  project:\n    name: demo\n  git:\n    botName: Bot\n    botEmail: bot@example.com\n';
+    write(cwd, '.waffle/waffle.yaml', origCfg);
+    git(cwd, 'add', '.waffle/waffle.yaml');
+    git(cwd, 'commit', '-qm', 'track config');
+
+    const instRes = spawnSync(
+      process.execPath,
+      [CLI, 'install', '--exclude', '--allow-unreleased', '--cwd', cwd, 'mods/waffle-view'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(instRes.status, 0);
+    assert.match(instRes.stderr, /tracked by Git/);
+    assert.equal(fs.readFileSync(path.join(cwd, '.waffle/waffle.yaml'), 'utf8'), origCfg);
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
+
+    // Untrack config, render, commit the lock, then change config and run render --exclude -> lock stays unchanged.
+    git(cwd, 'rm', '-q', '--cached', '.waffle/waffle.yaml');
+    git(cwd, 'commit', '-qm', 'untrack config');
+    const r1 = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], { encoding: 'utf8' });
+    assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+    const origLock = fs.readFileSync(path.join(cwd, '.waffle/waffle.lock.json'), 'utf8');
+    git(cwd, 'add', '-f', '.waffle/waffle.lock.json');
+    git(cwd, 'commit', '-qm', 'track lock');
+
+    write(cwd, '.waffle/waffle.yaml', 'targets: [claude]\nstacks: []\ninclude: []\nconfig:\n  project:\n    name: demo\n');
+    const r2 = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], { encoding: 'utf8' });
+    assert.notEqual(r2.status, 0);
+    assert.match(r2.stderr, /waffle\.lock\.json is tracked by Git/);
+    assert.equal(fs.readFileSync(path.join(cwd, '.waffle/waffle.lock.json'), 'utf8'), origLock);
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
+  });
+
   test('--exclude fails cleanly outside a Git repository', () => {
     const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'waffle-nogit-'));
     try {
