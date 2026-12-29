@@ -14,10 +14,22 @@ import { upstreamLockEntries } from './upstream.mjs';
 import { safeDestination, acquirePreparation, recoverPreparation, replaceBytes, readBytes, sameBytes, RECEIPT_FILE, isHarnessPath as harnessPath } from './preparation-transaction.mjs';
 import { applySettings, parseSettingsKey, settingsConflicts, settingsValueAt } from './settings.mjs';
 
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 /** @param {string} cwd @param {string[]} args */
-const git = (cwd, args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-/** The committed bytes of a file as text, or null when HEAD doesn't have it. @param {string} cwd @param {string} rel */
-const committed = (cwd, rel) => { try { return git(cwd, ['show', `HEAD:${rel}`]); } catch { return null; } };
+const git = (cwd, args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+/** The committed bytes of a file as text, or null ONLY when HEAD truly lacks the path.
+ * Real Git read errors (corrupt object, permission error, etc.) are rethrown with context.
+ * @param {string} cwd @param {string} rel */
+function committed(cwd, rel) {
+  const listed = git(cwd, ['ls-tree', '-z', 'HEAD', '--', rel]);
+  if (!listed) return null;
+  try {
+    return git(cwd, ['show', `HEAD:${rel}`]);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`failed to read committed ${rel} from HEAD: ${detail}`);
+  }
+}
 /** @param {string} p */
 const present = (p) => { try { return fs.lstatSync(p); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
 /** @param {string} p @returns {any} JSON is validated by the consuming boundary. */

@@ -26,11 +26,15 @@ import {
   loadProjectConfig,
   ensureGitignoreEntries,
   ensureExcludeEntries,
+  verifyExcludeCoverage,
   gitIgnoreStatus,
   recommendedGitignoreEntries,
   CONFIG_FILE,
+  LOCK_FILE,
+  LOCAL_LOCK_FILE,
   BASELINE_GITIGNORE_ENTRIES,
 } from './lib/project.mjs';
+import { parseSettingsKey } from './lib/settings.mjs';
 
 const toolkitRoot = path.resolve(fileURLToPath(import.meta.url), '..', '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(toolkitRoot, 'package.json'), 'utf8'));
@@ -89,6 +93,7 @@ try {
         fail(`${command} takes no refs — use \`wafflestack install <ref…>\` to add a stack or item (it persists the choice, then re-renders); bare \`${command}\` re-renders the current selection`);
       }
       const toolkitIdentity = requireRelease(command);
+      if (exclude) preflightExclude(toolkitIdentity, null, { untrustedConfig });
       const rendered = runRender(force, toolkitIdentity, null, { untrustedConfig });
       if (gitignore) offerGitignore();
       if (exclude) offerExclude(rendered);
@@ -101,6 +106,7 @@ try {
       // Gate BEFORE installRefs persists anything: a refused install must leave waffle.yaml as it found it.
       const toolkitIdentity = requireRelease('install');
       const installed = args.length ? installRefs({ toolkitRoot, cwd, refs: args, log: console.log }) : null;
+      if (exclude) preflightExclude(toolkitIdentity, installed);
       const rendered = runRender(force, toolkitIdentity, installed);
       if (gitignore) offerGitignore();
       if (exclude) offerExclude(rendered);
@@ -285,8 +291,10 @@ try {
       if (exclude) {
         const { added } = ensureExcludeEntries(cwd, ['.waffle/', ...BASELINE_GITIGNORE_ENTRIES]);
         reportExclude(added, console.error);
+        const cov = verifyExcludeCoverage(cwd, [CONFIG_FILE]);
+        assertExcludeCoverage(cov);
       }
-      process.stdout.write(setupGuide(toolkitRoot, pkg.version, created ? undefined : cwd));
+      process.stdout.write(setupGuide(toolkitRoot, pkg.version, created ? undefined : cwd, { exclude }));
       break;
     }
     case 'list': {
@@ -559,17 +567,82 @@ function offerGitignore() {
   reportGitignore(ensureGitignoreEntries(cwd, [...recommendedGitignoreEntries(toolkit, project), ...leaks]));
 }
 
-// Posture 3 twin of `offerGitignore`: writes `.git/info/exclude` instead of `.gitignore`, covering
-// `.waffle/` and every untracked rendered path so the repo itself stays unaware of wafflestack.
+// Pre-write safety check for `--exclude`: verify we won't mutate tracked files or newly hide a
+// pre-existing user-owned settings file (e.g. untracked, unignored `.claude/settings.json`).
+function preflightExclude(toolkitIdentity, installed = null, { untrustedConfig = false } = {}) {
+  const planned = renderProject({
+    toolkitRoot,
+    cwd,
+    toolkitVersion: pkg.version,
+    toolkitIdentity,
+    untrustedConfig,
+    planOnly: true,
+  });
+  if (!planned.ok) {
+    for (const e of planned.errors) console.error(`error: ${e}`);
+    if (installed?.rollback()) {
+      console.error(`error: install refused — ${CONFIG_FILE} was restored; nothing was written`);
+    }
+    process.exit(1);
+  }
+  const written = [...planned.plan.effective.outputs.keys()];
+  const settingsFiles = [...new Set([...planned.plan.effective.settings.keys()].map((k) => parseSettingsKey(k)?.file ?? k))];
+  const checkPaths = [...new Set([...written, ...settingsFiles])];
+  if (!checkPaths.length) return;
+  const status = gitIgnoreStatus(cwd, checkPaths);
+  if (!status) {
+    if (installed?.rollback()) console.error(`error: install refused — ${CONFIG_FILE} was restored`);
+    fail('--exclude: could not query Git tracking/ignore status before rendering');
+  }
+  const conflicts = [];
+  for (const sf of settingsFiles) {
+    if (status.tracked.has(sf)) {
+      conflicts.push(`${sf} is tracked by Git — rendering into it would leave a committable diff in a local-only (--exclude) setup`);
+    } else if (fs.existsSync(path.join(cwd, sf)) && !status.ignored.has(sf)) {
+      conflicts.push(`${sf} already exists and is not ignored — --exclude refuses to merge into and newly hide a user-owned settings file (exclude it explicitly first, or back it up)`);
+    }
+  }
+  for (const p of written) {
+    if (status.tracked.has(p)) {
+      conflicts.push(`${p} is tracked by Git — refusing to overwrite a tracked file in local-only (--exclude) mode`);
+    }
+  }
+  if (conflicts.length) {
+    if (installed?.rollback()) {
+      console.error(`error: install refused — ${CONFIG_FILE} was restored; nothing was written`);
+    }
+    fail(`--exclude refused before writing:\n${conflicts.map((c) => `  - ${c}`).join('\n')}`);
+  }
+}
+
+// Posture 3 twin of `offerGitignore`: writes literal, root-anchored `.git/info/exclude` entries
+// instead of `.gitignore`, then re-queries Git to verify every local-only path is actually ignored.
 function offerExclude(rendered) {
   const toolkit = loadToolkit(toolkitRoot);
   const project = loadProjectConfig(cwd);
   const candidates = [...new Set([...(rendered.written ?? []), ...(rendered.settingsFiles ?? [])])];
-  const status = candidates.length ? gitIgnoreStatus(cwd, candidates) : null;
-  const untracked = candidates.filter((p) => !status?.tracked.has(p));
+  const status = candidates.length ? gitIgnoreStatus(cwd, candidates) : { tracked: new Set(), ignored: new Set(), beyondSymlink: new Set() };
+  if (!status) fail('--exclude: could not query Git tracking/ignore status after rendering');
+  const untracked = candidates.filter((p) => !status.tracked.has(p));
   const entries = ['.waffle/', ...recommendedGitignoreEntries(toolkit, project), ...untracked];
   const { added } = ensureExcludeEntries(cwd, entries);
   reportExclude(added);
+  const verifyPaths = [
+    CONFIG_FILE,
+    LOCK_FILE,
+    ...(fs.existsSync(path.join(cwd, LOCAL_LOCK_FILE)) ? [LOCAL_LOCK_FILE] : []),
+    ...candidates,
+  ];
+  assertExcludeCoverage(verifyExcludeCoverage(cwd, verifyPaths));
+}
+
+function assertExcludeCoverage(cov) {
+  if (cov.ok) return;
+  if (cov.error) fail(cov.error);
+  const lines = ['--exclude: Git still considers local-only path(s) publishable:'];
+  for (const p of cov.tracked) lines.push(`  - tracked by Git: ${p}`);
+  for (const p of cov.uncovered) lines.push(`  - not ignored (check higher-priority .gitignore negations): ${p}`);
+  fail(lines.join('\n'));
 }
 
 function reportExclude(added, out = console.log) {

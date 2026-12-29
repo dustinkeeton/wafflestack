@@ -615,12 +615,17 @@ npx --yes "github:dustinkeeton/wafflestack#$TAG" setup --exclude
 npx --yes "github:dustinkeeton/wafflestack#$TAG" render --exclude
 ```
 
-`render --exclude` (and `install --exclude`) writes `.waffle/` and every untracked rendered path
-into `.git/info/exclude`, leaving `.gitignore` untouched and `git status` clean. To provision a new
-worktree under Posture 3, copy (or link just the config file) `.waffle/waffle.yaml` from the main
-checkout or an external folder into the worktree and run `wafflestack render --exclude --cwd "$PWD"`
-— each worktree gets its own real rendered files without symlinking whole `.claude/` or `.agents/`
-directories.
+`render --exclude` (and `install --exclude`) writes literal, repository-root-anchored rules for
+`.waffle/` and every untracked rendered path into `.git/info/exclude`, then re-checks Git to verify
+that every local-only path is actually ignored (failing if a higher-priority `.gitignore` negation
+like `!/.waffle/` leaves a file visible). It also refuses before writing if rendering would modify a
+tracked file or newly hide a pre-existing, unignored `.claude/settings.json`. `setup --exclude`
+emits a Posture 3 playbook that uses `--exclude` and skips commit steps.
+
+To provision a new worktree under Posture 3, copy (or link just the config file)
+`.waffle/waffle.yaml` from the main checkout or an external folder into the worktree and run
+`wafflestack render --exclude --cwd "$PWD"` — each worktree gets its own real rendered files without
+symlinking whole `.claude/` or `.agents/` directories.
 
 If you want to version `.waffle/waffle.yaml` across machines without committing it to the code
 repo, keep the config in a private folder of its own (for example, a private dotfiles or config

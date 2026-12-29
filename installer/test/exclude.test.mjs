@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ensureExcludeEntries, resolveGitExcludeFile } from '../lib/project.mjs';
+import {
+  ensureExcludeEntries,
+  formatGitExcludePattern,
+  resolveGitExcludeFile,
+} from '../lib/project.mjs';
 
 const CLI = path.resolve(fileURLToPath(import.meta.url), '..', '..', 'cli.mjs');
 
@@ -43,14 +47,23 @@ describe('--exclude (Posture 3 .git/info/exclude)', () => {
     fs.rmSync(cwd, { recursive: true, force: true });
   });
 
-  test('ensureExcludeEntries writes to shared .git/info/exclude from a linked worktree without touching .gitignore', () => {
+  test('formatGitExcludePattern anchors at repo root, prefixes subdirs, escapes globs, and rejects unrepresentable names', () => {
+    assert.equal(formatGitExcludePattern('docs/[id].md', ''), '/docs/\\[id\\].md');
+    assert.equal(formatGitExcludePattern('CONTRIBUTING.md', ''), '/CONTRIBUTING.md');
+    assert.equal(formatGitExcludePattern('.waffle/', 'pkg/'), '/pkg/.waffle/');
+    assert.equal(formatGitExcludePattern('file with trailing  ', ''), '/file with trailing\\ \\ ');
+    assert.throws(() => formatGitExcludePattern('bad\nname.md', ''), /newline or NUL/);
+    assert.throws(() => formatGitExcludePattern('../escape', ''), /relative traversal/);
+  });
+
+  test('ensureExcludeEntries writes root-anchored rules to shared .git/info/exclude from a linked worktree without touching .gitignore', () => {
     const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'waffle-exclude-wt-'));
     try {
       git(cwd, 'worktree', 'add', '-qb', 'feat', wt);
       const excludePath = resolveGitExcludeFile(wt);
       assert.ok(excludePath && excludePath.endsWith(path.join('.git', 'info', 'exclude')));
       const first = ensureExcludeEntries(wt, ['.waffle/', '.claude/skills/foo/SKILL.md']);
-      assert.deepEqual(first.added, ['.waffle/', '.claude/skills/foo/SKILL.md']);
+      assert.deepEqual(first.added, ['/.waffle/', '/.claude/skills/foo/SKILL.md']);
       const again = ensureExcludeEntries(wt, ['.waffle/', '.claude/skills/foo/SKILL.md']);
       assert.deepEqual(again.added, []);
       assert.equal(fs.existsSync(path.join(wt, '.gitignore')), false);
@@ -60,15 +73,134 @@ describe('--exclude (Posture 3 .git/info/exclude)', () => {
     }
   });
 
-  test('setup --exclude hides .waffle/ in .git/info/exclude and leaves git status clean', () => {
+  test('setup --exclude hides .waffle/ in .git/info/exclude, leaves git status clean, and emits a Posture 3 playbook', () => {
     const res = spawnSync(process.execPath, [CLI, 'setup', '--exclude', '--cwd', cwd], { encoding: 'utf8' });
     assert.equal(res.status, 0, res.stdout + res.stderr);
     assert.match(res.stderr, /\.git\/info\/exclude: added/);
+    assert.match(res.stdout, /Local-only mode \(`--exclude` \/ Posture 3\)/);
+    assert.match(res.stdout, /render --exclude/);
+    assert.match(res.stdout, /Skip every commit step/);
     assert.equal(fs.existsSync(path.join(cwd, '.gitignore')), false);
-    assert.equal(git(cwd, 'status', '--porcelain'), '');
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
   });
 
-  test('render --exclude hides .waffle/ and untracked rendered files, skips tracked ones, and is idempotent', () => {
+  test('render --exclude treats paths as literal repo-root-relative paths (special chars + unrelated siblings)', () => {
+    const extStack = fs.mkdtempSync(path.join(os.tmpdir(), 'waffle-ext-stack-'));
+    try {
+      write(
+        extStack,
+        'stack.yaml',
+        'name: lit-test\ndescription: Literal path test\nfiles:\n  - docs/[id].md\n  - CONTRIBUTING.md\n',
+      );
+      write(extStack, 'files/docs/[id].md', '# Literal bracket doc\n');
+      write(extStack, 'files/CONTRIBUTING.md', '# Root contributing\n');
+      write(
+        cwd,
+        '.waffle/waffle.yaml',
+        `targets: [claude]\nstacks:\n  - name: lit-test\n    source: ${extStack}\n`,
+      );
+      // Unrelated siblings that MUST remain visible to Git.
+      write(cwd, 'docs/i.md', 'unrelated sibling\n');
+      write(cwd, 'sub/CONTRIBUTING.md', 'nested sibling\n');
+
+      const res = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+
+      const status = git(cwd, 'status', '--porcelain', '-uall');
+      assert.match(status, /^\?\? docs\/i\.md$/m, status);
+      assert.match(status, /^\?\? sub\/CONTRIBUTING\.md$/m, status);
+      assert.doesNotMatch(status, /\[id\]\.md/, status);
+      assert.doesNotMatch(status, /^\?\? CONTRIBUTING\.md$/m, status);
+      assert.doesNotMatch(status, /\.waffle\//, status);
+    } finally {
+      fs.rmSync(extStack, { recursive: true, force: true });
+    }
+  });
+
+  test('render --exclude with --cwd in a subdirectory prefixes rules with the repo-relative prefix', () => {
+    const pkg = path.join(cwd, 'pkg');
+    write(
+      pkg,
+      '.waffle/waffle.yaml',
+      'targets: [claude]\nstacks: []\ninclude: [skills/git-workflow]\nconfig:\n  project:\n    name: demo\n  git:\n    botName: Bot\n    botEmail: bot@example.com\n',
+    );
+    const res = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', pkg], {
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const excludeText = fs.readFileSync(resolveGitExcludeFile(pkg), 'utf8');
+    assert.match(excludeText, /^\/pkg\/\.waffle\/$/m);
+    assert.match(excludeText, /^\/pkg\/\.claude\/skills\/git-workflow\/SKILL\.md$/m);
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
+  });
+
+  test('setup --exclude and render --exclude fail when higher-priority .gitignore negations leave files visible', () => {
+    write(cwd, '.gitignore', '!/.waffle/\n!/.waffle/**\n!/.claude/skills/**\n');
+    git(cwd, 'add', '.gitignore');
+    git(cwd, 'commit', '-qm', 'add negations');
+
+    const setupRes = spawnSync(process.execPath, [CLI, 'setup', '--exclude', '--cwd', cwd], { encoding: 'utf8' });
+    assert.notEqual(setupRes.status, 0, 'setup --exclude must fail when .waffle/waffle.yaml stays unignored');
+    assert.match(setupRes.stderr, /not ignored/);
+    assert.match(setupRes.stderr, /\.waffle\/waffle\.yaml/);
+
+    write(
+      cwd,
+      '.waffle/waffle.yaml',
+      'targets: [claude]\nstacks: []\ninclude: [skills/git-workflow]\nconfig:\n  project:\n    name: demo\n  git:\n    botName: Bot\n    botEmail: bot@example.com\n',
+    );
+    const renderRes = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(renderRes.status, 0, 'render --exclude must fail when rendered skills stay unignored');
+    assert.match(renderRes.stderr, /not ignored/);
+    assert.match(renderRes.stderr, /\.claude\/skills\/git-workflow\/SKILL\.md/);
+  });
+
+  test('render --exclude refuses to modify tracked settings or newly hide an existing unignored settings file, but allows an already-private settings file', () => {
+    const configWithMod =
+      'targets: [claude]\nstacks: []\ninclude: [mods/waffle-view]\nconfig:\n  project:\n    name: demo\n';
+    write(cwd, '.waffle/waffle.yaml', configWithMod);
+
+    // 1. Tracked .claude/settings.json -> refused BEFORE writing.
+    const originalTracked = '{\n  "permissions": {\n    "allow": ["Bash(npm test)"]\n  }\n}\n';
+    write(cwd, '.claude/settings.json', originalTracked);
+    git(cwd, 'add', '.claude/settings.json');
+    git(cwd, 'commit', '-qm', 'track settings');
+
+    const trackedRes = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(trackedRes.status, 0);
+    assert.match(trackedRes.stderr, /tracked by Git/);
+    assert.equal(fs.readFileSync(path.join(cwd, '.claude/settings.json'), 'utf8'), originalTracked);
+
+    // 2. Untracked, unignored .claude/settings.json -> refused BEFORE writing or hiding.
+    git(cwd, 'rm', '-q', '--cached', '.claude/settings.json');
+    git(cwd, 'commit', '-qm', 'untrack settings');
+    const unignoredRes = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(unignoredRes.status, 0);
+    assert.match(unignoredRes.stderr, /not ignored/);
+    assert.equal(fs.readFileSync(path.join(cwd, '.claude/settings.json'), 'utf8'), originalTracked);
+    assert.match(git(cwd, 'status', '--porcelain', '-uall'), /^\?\? \.claude\/settings\.json$/m);
+
+    // 3. Already-excluded (private) .claude/settings.json -> allowed and merged cleanly.
+    ensureExcludeEntries(cwd, ['.claude/settings.json']);
+    const privateRes = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
+      encoding: 'utf8',
+    });
+    assert.equal(privateRes.status, 0, privateRes.stdout + privateRes.stderr);
+    const merged = JSON.parse(fs.readFileSync(path.join(cwd, '.claude/settings.json'), 'utf8'));
+    assert.deepEqual(merged.permissions.allow, ['Bash(npm test)']);
+    assert.equal(merged.enabledPlugins['waffle-view@wafflestack'], true);
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
+  });
+
+  test('render --exclude hides .waffle/ and untracked rendered files and is idempotent', () => {
     write(
       cwd,
       '.waffle/waffle.yaml',
@@ -80,11 +212,11 @@ describe('--exclude (Posture 3 .git/info/exclude)', () => {
     assert.equal(first.status, 0, first.stdout + first.stderr);
     assert.match(first.stdout, /\.git\/info\/exclude: added/);
     assert.equal(fs.existsSync(path.join(cwd, '.gitignore')), false);
-    assert.equal(git(cwd, 'status', '--porcelain'), '');
+    assert.equal(git(cwd, 'status', '--porcelain', '-uall'), '');
 
     const excludeText = fs.readFileSync(resolveGitExcludeFile(cwd), 'utf8');
-    assert.match(excludeText, /^\.waffle\/$/m);
-    assert.match(excludeText, /^\.claude\/skills\/git-workflow\/SKILL\.md$/m);
+    assert.match(excludeText, /^\/\.waffle\/$/m);
+    assert.match(excludeText, /^\/\.claude\/skills\/git-workflow\/SKILL\.md$/m);
 
     const second = spawnSync(process.execPath, [CLI, 'render', '--exclude', '--allow-unreleased', '--cwd', cwd], {
       encoding: 'utf8',

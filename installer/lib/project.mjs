@@ -303,8 +303,58 @@ export function resolveGitExcludeFile(cwd, runGit = defaultRunGit(cwd)) {
 }
 
 /**
+ * Resolve the project's POSIX relative prefix from the Git top-level (`""` at root, `"pkg/"` in a
+ * subdirectory), or `null` when `cwd` is not inside a Git work tree.
+ *
+ * @param {string} cwd
+ * @param {(args: string[], input?: string) => { status: number|null, stdout: string, error?: Error }} [runGit]
+ * @returns {string | null}
+ */
+export function resolveGitPrefix(cwd, runGit = defaultRunGit(cwd)) {
+  const res = runGit(['rev-parse', '--show-prefix']);
+  if (res.error || res.status !== 0) return null;
+  const raw = res.stdout.replace(/\r?\n$/, '').replace(/\\/g, '/');
+  if (!raw) return '';
+  return raw.endsWith('/') ? raw : `${raw}/`;
+}
+
+/**
+ * Format a project-relative path as a literal, repository-root-anchored `.git/info/exclude` pattern.
+ * Prefixes with `gitPrefix`, anchors with leading `/`, escapes Git pattern metacharacters, and
+ * rejects paths that cannot be represented in an exclude file.
+ *
+ * @param {string} entry project-relative path (trailing `/` marks a directory rule)
+ * @param {string} [gitPrefix=''] Git `--show-prefix` value (`""` or `"sub/"`)
+ * @returns {string}
+ */
+export function formatGitExcludePattern(entry, gitPrefix = '') {
+  const raw = String(entry);
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error(`cannot represent path with newline or NUL in .git/info/exclude: ${JSON.stringify(raw)}`);
+  }
+  const normalized = raw.replace(/\\/g, '/');
+  const isDir = normalized.endsWith('/');
+  let rel = normalized.replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '');
+  if (!rel) {
+    throw new Error(`cannot represent empty path in .git/info/exclude: ${JSON.stringify(raw)}`);
+  }
+  const segments = rel.split('/');
+  if (segments.some((s) => s === '' || s === '.' || s === '..')) {
+    throw new Error(`cannot represent relative traversal path in .git/info/exclude: ${JSON.stringify(raw)}`);
+  }
+  const cleanPrefix = String(gitPrefix).replace(/\\/g, '/').replace(/^\/+/, '');
+  const full = cleanPrefix ? `${cleanPrefix.replace(/\/+$/, '')}/${rel}` : rel;
+  // Escape Git ignore metacharacters so literal brackets/wildcards match only this exact path.
+  const escaped = full
+    .replace(/[\\*?[\]]/g, '\\$&')
+    .replace(/ +$/, (spaces) => spaces.replace(/ /g, '\\ '));
+  return `/${escaped}${isDir ? '/' : ''}`;
+}
+
+/**
  * Idempotently append consumer-approved Posture 3 entries to `.git/info/exclude` (local to this
- * clone, shared across its linked worktrees, never committed or pushed).
+ * clone, shared across its linked worktrees, never committed or pushed). Every entry is formatted
+ * as a literal, repository-root-anchored pattern prefixed with Git's `--show-prefix`.
  *
  * @param {string} cwd
  * @param {Iterable<string>} entries
@@ -313,10 +363,41 @@ export function resolveGitExcludeFile(cwd, runGit = defaultRunGit(cwd)) {
  */
 export function ensureExcludeEntries(cwd, entries, runGit = defaultRunGit(cwd)) {
   const file = resolveGitExcludeFile(cwd, runGit);
-  if (!file) {
+  const prefix = resolveGitPrefix(cwd, runGit);
+  if (!file || prefix === null) {
     throw new Error('--exclude requires a Git repository (could not locate .git/info/exclude)');
   }
-  return { file, added: ensureIgnoreEntriesInFile(file, entries) };
+  const patterns = [...entries].map((e) => formatGitExcludePattern(e, prefix));
+  return { file, added: ensureIgnoreEntriesInFile(file, patterns) };
+}
+
+/**
+ * Re-query Git after writing `.git/info/exclude` to verify that every Posture 3 path is genuinely
+ * untracked and ignored (higher-priority `.gitignore` negations like `!/.waffle/` can override
+ * `.git/info/exclude`). Fails closed when Git cannot answer.
+ *
+ * @param {string} cwd
+ * @param {string[]} paths project-relative paths to verify
+ * @param {(args: string[], input?: string) => { status: number|null, stdout: string, error?: Error }} [runGit]
+ * @returns {{ ok: boolean, error: string|null, tracked: string[], uncovered: string[] }}
+ */
+export function verifyExcludeCoverage(cwd, paths, runGit = defaultRunGit(cwd)) {
+  const unique = [...new Set(paths)];
+  if (!unique.length) return { ok: true, error: null, tracked: [], uncovered: [] };
+  const status = gitIgnoreStatus(cwd, unique, runGit);
+  if (!status) {
+    return {
+      ok: false,
+      error: '--exclude: could not verify Git ignore/tracking status',
+      tracked: [],
+      uncovered: [],
+    };
+  }
+  const tracked = unique.filter((p) => status.tracked.has(p));
+  const uncovered = unique.filter(
+    (p) => !status.tracked.has(p) && !status.ignored.has(p) && !status.beyondSymlink.has(p),
+  );
+  return { ok: tracked.length === 0 && uncovered.length === 0, error: null, tracked, uncovered };
 }
 
 /**
